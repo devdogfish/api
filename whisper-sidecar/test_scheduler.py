@@ -1,0 +1,81 @@
+import threading
+import time
+import unittest
+
+from test_model_cache import ModelCacheTests
+
+
+class FakeSegment:
+    def __init__(self, index):
+        self.start, self.end, self.text = index * 30.0, index * 30.0 + 30.0, f"window {index}"
+
+
+class SteppingModel:
+    """Each segment step blocks until the test lets it run, like one 30 s decoding window."""
+
+    def __init__(self, name, log, windows=3, gate=None):
+        self.name, self.log, self.windows, self.gate = name, log, windows, gate
+
+    def transcribe(self, path, **kwargs):
+        def segments():
+            for index in range(self.windows):
+                if self.gate:
+                    self.gate.wait(5)
+                    self.gate.clear()
+                self.log.append(f"{self.name}:{index}")
+                yield FakeSegment(index)
+
+        return segments(), type("Info", (), {"duration": self.windows * 30.0, "language": "en"})()
+
+
+class SchedulerTests(unittest.TestCase):
+    def setUp(self):
+        loader = ModelCacheTests("setUp")
+        loader.setUp()
+        self.app = loader.app
+        self.log = []
+        self.gate = threading.Event()
+        models = {
+            "base": SteppingModel("background", self.log, windows=4, gate=self.gate),
+            "large-v3-turbo": SteppingModel("interactive", self.log, windows=2),
+        }
+        self.app.acquire_model = lambda name: models[name]
+        self.app.release_model = lambda name: None
+
+    def test_an_interactive_request_runs_between_background_windows(self):
+        results = {}
+        background = threading.Thread(target=lambda: results.setdefault(
+            "background", self.app.transcribe_media("base", "episode.mp3", None, 1, "background")))
+        background.start()
+        self.gate.set()  # background decodes window 0
+        while "background:0" not in self.log:
+            time.sleep(0.01)
+
+        interactive = threading.Thread(target=lambda: results.setdefault(
+            "interactive", self.app.transcribe_media("large-v3-turbo", "call.webm", "en", 1, "interactive")))
+        interactive.start()
+        while self.app.scheduler.interactive_waiting == 0 and not self.log[1:]:
+            time.sleep(0.01)
+        self.gate.set()  # background window 1 was already waiting for its turn or runs now
+        interactive.join(5)
+        for _ in range(4):
+            self.gate.set()
+            time.sleep(0.02)
+        background.join(5)
+
+        self.assertFalse(interactive.is_alive())
+        self.assertFalse(background.is_alive())
+        first_interactive = self.log.index("interactive:0")
+        self.assertLessEqual(first_interactive, 2, self.log)
+        self.assertEqual(self.log.index("interactive:1"), first_interactive + 1, self.log)
+        self.assertEqual(len(results["background"][0]), 4)
+        self.assertEqual(len(results["interactive"][0]), 2)
+
+    def test_an_interactive_request_takes_one_turn_for_the_whole_file(self):
+        segments, info = self.app.transcribe_media("large-v3-turbo", "call.webm", "en", 1, "interactive")
+        self.assertEqual([s.text for s in segments], ["window 0", "window 1"])
+        self.assertFalse(self.app.scheduler.busy)
+
+
+if __name__ == "__main__":
+    unittest.main()

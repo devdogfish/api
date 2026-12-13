@@ -42,18 +42,36 @@ class ModelCacheTests(unittest.TestCase):
         sys.modules.pop("app", None)
         self.app = importlib.import_module("app")
         self.app._models.clear()
+        self.app._in_use.clear()
 
     def tearDown(self):
         self.app._models.clear()
+        self.app._in_use.clear()
 
-    def test_loading_a_different_model_unloads_the_prior_model(self):
-        first = self.app.get_model("base")
-        second = self.app.get_model("large-v3-turbo")
+    def test_two_models_stay_loaded_and_a_third_evicts_the_least_recently_used(self):
+        base = self.app.acquire_model("base")
+        self.app.release_model("base")
+        turbo = self.app.acquire_model("large-v3-turbo")
+        self.app.release_model("large-v3-turbo")
+        self.assertFalse(base.closed)
 
-        self.assertTrue(first.closed)
-        self.assertFalse(second.closed)
-        self.assertNotIn("base", self.app._models)
-        self.assertIs(self.app._models["large-v3-turbo"], second)
+        small = self.app.acquire_model("small")
+        self.app.release_model("small")
+
+        self.assertTrue(base.closed)
+        self.assertFalse(turbo.closed)
+        self.assertEqual(sorted(self.app._models), ["large-v3-turbo", "small"])
+        self.assertIs(small, self.app._models["small"])
+
+    def test_a_model_in_use_is_never_unloaded(self):
+        base = self.app.acquire_model("base")
+        self.app.acquire_model("large-v3-turbo")
+        self.app.release_model("large-v3-turbo")
+
+        self.app.acquire_model("small")
+
+        self.assertFalse(base.closed)
+        self.assertNotIn("large-v3-turbo", self.app._models)
 
 
 if __name__ == "__main__":

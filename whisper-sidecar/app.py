@@ -1,8 +1,11 @@
+import gc
 import os
+import shutil
 import tempfile
 import threading
 import time
-import gc
+from collections import OrderedDict
+from contextlib import contextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
@@ -13,9 +16,19 @@ DEVICE = os.getenv("WHISPER_DEVICE", "cpu")
 COMPUTE_TYPE = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
 CPU_THREADS = int(os.getenv("WHISPER_CPU_THREADS", str(min(4, os.cpu_count() or 1))))
 NUM_WORKERS = int(os.getenv("WHISPER_NUM_WORKERS", "1"))
+# Two models stay loaded so a background job on `low` and an interactive one on `high`
+# do not unload each other's model on every turn.
+MAX_LOADED_MODELS = max(1, int(os.getenv("WHISPER_MAX_LOADED_MODELS", "2")))
+# Silero VAD skips silence before decoding: a call recording side is mostly the other person
+# talking, and Whisper invents "Thank you." over silence. Interactive only: VAD runs over the whole
+# file inside the first turn, which for a 10-minute background piece would hold the turn ~a minute.
+VAD_FILTER = os.getenv("WHISPER_VAD_FILTER", "1") not in {"0", "false", "no"}
 
 LEVELS = {"low", "medium", "high"}
 LANGUAGES = {"en", "de"}
+# interactive: someone waits for this answer (a voice note, a call recording).
+# background: bulk work (podcast episodes) that yields to interactive requests.
+PRIORITIES = {"interactive", "background"}
 
 DEFAULT_MODEL_MAP = {
     # Benchmarked on this ARM64 VPS: base was faster and more reliable than tiny,
@@ -35,8 +48,49 @@ DEFAULT_MODEL_MAP = {
 }
 
 app = FastAPI(title="girke-api whisper sidecar")
-_models: dict[str, WhisperModel] = {}
+_models: "OrderedDict[str, WhisperModel]" = OrderedDict()
+_in_use: dict[str, int] = {}
 _model_lock = threading.Lock()
+
+
+class Scheduler:
+    """One transcription computes at a time. Interactive requests go first and run whole;
+    background requests compute one decoding window per turn, so a waiting interactive
+    request starts after at most one window instead of after a whole episode."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self.busy = False
+        self.interactive_waiting = 0
+        self.background_waiting = 0
+
+    @contextmanager
+    def turn(self, priority: str):
+        with self._cond:
+            if priority == "interactive":
+                self.interactive_waiting += 1
+                try:
+                    while self.busy:
+                        self._cond.wait()
+                finally:
+                    self.interactive_waiting -= 1
+            else:
+                self.background_waiting += 1
+                try:
+                    while self.busy or self.interactive_waiting:
+                        self._cond.wait()
+                finally:
+                    self.background_waiting -= 1
+            self.busy = True
+        try:
+            yield
+        finally:
+            with self._cond:
+                self.busy = False
+                self._cond.notify_all()
+
+
+scheduler = Scheduler()
 
 
 def _env_key(level: str, language: str | None) -> str:
@@ -54,10 +108,16 @@ def resolve_model(level: str, language: str | None) -> str:
     return DEFAULT_MODEL_MAP[(level, language)]
 
 
-def get_model(model_name: str) -> WhisperModel:
+def acquire_model(model_name: str) -> WhisperModel:
+    """The loaded model, marked in use until release_model. Loading evicts the least
+    recently used idle model once MAX_LOADED_MODELS are loaded; a model in use is never unloaded."""
     with _model_lock:
         if model_name not in _models:
-            unload_models_except(model_name)
+            for loaded_name in list(_models):
+                if len(_models) < MAX_LOADED_MODELS:
+                    break
+                if not _in_use.get(loaded_name):
+                    _unload(loaded_name)
             _models[model_name] = WhisperModel(
                 model_name,
                 device=DEVICE,
@@ -65,25 +125,52 @@ def get_model(model_name: str) -> WhisperModel:
                 cpu_threads=CPU_THREADS,
                 num_workers=NUM_WORKERS,
             )
+        _models.move_to_end(model_name)
+        _in_use[model_name] = _in_use.get(model_name, 0) + 1
         return _models[model_name]
 
 
-def unload_models_except(model_name: str) -> None:
-    for loaded_name, model in list(_models.items()):
-        if loaded_name == model_name:
-            continue
+def release_model(model_name: str) -> None:
+    with _model_lock:
+        _in_use[model_name] = max(0, _in_use.get(model_name, 0) - 1)
 
-        close = getattr(model, "close", None)
-        if callable(close):
-            close()
-        else:
-            inner_model = getattr(model, "model", None)
-            unload = getattr(inner_model, "unload_model", None)
-            if callable(unload):
-                unload()
 
-        del _models[loaded_name]
+def _unload(model_name: str) -> None:
+    model = _models.pop(model_name)
+    close = getattr(model, "close", None)
+    if callable(close):
+        close()
+    else:
+        unload = getattr(getattr(model, "model", None), "unload_model", None)
+        if callable(unload):
+            unload()
     gc.collect()
+
+
+def transcribe_media(model_name: str, media_path: str, language: str | None, beam_size: int, priority: str):
+    """faster-whisper decodes lazily, one 30 s window per step of the segment iterator.
+    Interactive work takes one turn for the whole file; background work takes a turn per step."""
+    model = acquire_model(model_name)
+    try:
+        with scheduler.turn(priority):
+            segments, info = model.transcribe(
+                media_path,
+                language=language,
+                beam_size=beam_size,
+                condition_on_previous_text=False,
+                vad_filter=VAD_FILTER and priority == "interactive",
+            )
+            if priority == "interactive":
+                return list(segments), info
+        segment_list = []
+        while True:
+            with scheduler.turn(priority):
+                segment = next(segments, None)
+            if segment is None:
+                return segment_list, info
+            segment_list.append(segment)
+    finally:
+        release_model(model_name)
 
 
 @app.get("/health")
@@ -94,6 +181,9 @@ def health() -> dict[str, object]:
         "compute_type": COMPUTE_TYPE,
         "cpu_threads": CPU_THREADS,
         "loaded_models": sorted(_models.keys()),
+        "busy": scheduler.busy,
+        "interactive_waiting": scheduler.interactive_waiting,
+        "background_waiting": scheduler.background_waiting,
     }
 
 
@@ -118,11 +208,17 @@ def models() -> dict[str, object]:
 
 
 @app.post("/transcribe")
-async def transcribe(
+def transcribe(
     file: UploadFile = File(...),
     level: str = Form("medium"),
     language: str | None = Form(None),
+    priority: str = Form("interactive"),
 ):
+    # A plain def runs in the threadpool, so the event loop keeps accepting requests while one computes.
+    normalized_priority = (priority or "interactive").strip().lower()
+    if normalized_priority not in PRIORITIES:
+        raise HTTPException(status_code=400, detail="invalid_priority")
+
     normalized_level = level.strip().lower()
     if normalized_level not in LEVELS:
         raise HTTPException(status_code=400, detail="invalid_level")
@@ -142,18 +238,18 @@ async def transcribe(
     started = time.time()
 
     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-        tmp.write(await file.read())
+        shutil.copyfileobj(file.file, tmp)
         tmp_path = tmp.name
 
     try:
         media_path = normalize_media_file(Path(tmp_path))
-        segments, info = get_model(model_name).transcribe(
+        segment_list, info = transcribe_media(
+            model_name,
             str(media_path),
-            language=normalized_language,
-            beam_size=int(os.getenv(f"WHISPER_BEAM_{normalized_level.upper()}", "1")),
-            condition_on_previous_text=False,
+            normalized_language,
+            int(os.getenv(f"WHISPER_BEAM_{normalized_level.upper()}", "1")),
+            normalized_priority,
         )
-        segment_list = list(segments)
         response_segments = [
             {
                 "start": round(segment.start, 3),
@@ -172,6 +268,7 @@ async def transcribe(
             "language": normalized_language or "auto",
             "detected_language": info.language,
             "model": model_name,
+            "priority": normalized_priority,
         }
     except ValueError as exc:
         if str(exc).startswith("unsupported_media_format"):
