@@ -147,7 +147,8 @@ def _unload(model_name: str) -> None:
     gc.collect()
 
 
-def transcribe_media(model_name: str, media_path: str, language: str | None, beam_size: int, priority: str):
+def transcribe_media(model_name: str, media_path: str, language: str | None, beam_size: int, priority: str,
+                     hotwords: str | None = None):
     """faster-whisper decodes lazily, one 30 s window per step of the segment iterator.
     Interactive work takes one turn for the whole file; background work takes a turn per step."""
     model = acquire_model(model_name)
@@ -158,6 +159,7 @@ def transcribe_media(model_name: str, media_path: str, language: str | None, bea
                 language=language,
                 beam_size=beam_size,
                 condition_on_previous_text=False,
+                hotwords=hotwords,
                 vad_filter=VAD_FILTER and priority == "interactive",
             )
             if priority == "interactive":
@@ -213,6 +215,7 @@ def transcribe(
     level: str = Form("medium"),
     language: str | None = Form(None),
     priority: str = Form("interactive"),
+    hotwords: str | None = Form(None),
 ):
     # A plain def runs in the threadpool, so the event loop keeps accepting requests while one computes.
     normalized_priority = (priority or "interactive").strip().lower()
@@ -249,6 +252,7 @@ def transcribe(
             normalized_language,
             int(os.getenv(f"WHISPER_BEAM_{normalized_level.upper()}", "1")),
             normalized_priority,
+            hotwords,
         )
         response_segments = [
             {

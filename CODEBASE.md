@@ -25,7 +25,7 @@ Protected endpoints use `bearerAuth`: `Authorization: Bearer <API Token>`.
 - `POST /api/v1/ocr`: protected image OCR upload; returns recognized text and line-level results.
 - `GET /api/v1/llm`, `POST /api/v1/llm/chat`: protected shared model; needs the `llm` token scope.
 - `GET /api/v1/transcription`: protected transcription metadata, including levels, language hints, and media formats.
-- `POST /api/v1/transcription/transcribe`: protected synchronous media transcription for shorter audio or video files.
+- `POST /api/v1/transcription/transcribe`: protected synchronous media transcription for shorter audio or video files. Optional `hotwords`: names likely said, so they are spelled right.
 - `GET /api/v1/transcription/jobs`: protected async transcription job list for the current token.
 - `POST /api/v1/transcription/jobs`: protected async transcription upload; creates a queued background job.
 - `GET /api/v1/transcription/jobs/{job_id}`: protected status and progress lookup for one transcription job.

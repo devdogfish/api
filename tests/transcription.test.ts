@@ -191,6 +191,20 @@ describe('transcription capability', () => {
     ])
   })
 
+  test('forwards hotwords to the sidecar, cut at 300 characters', async () => {
+    const forwarded: Array<FormDataEntryValue | null> = []
+    const whisperFetch: TranscriptionFetch = async (_url, init) => {
+      forwarded.push((init?.body as FormData).get('hotwords'))
+      return Response.json({ text: 'ok', segments: [], duration_seconds: 0.1, processing_seconds: 0.05, level: 'medium', language: 'de', detected_language: 'de', model: 'mock' })
+    }
+    const app = createApp({ apiTokenStore: testApiTokenStore(), version: 'test-version', whisperFetch })
+    for (const hotwords of ['Bitcoin, HYPE', 'x'.repeat(400), undefined]) {
+      const res = await app.request('/api/v1/transcription/transcribe', { method: 'POST', headers: authHeaders, body: makeForm(hotwords ? { hotwords } : {}) })
+      expect(res.status).toBe(200)
+    }
+    expect(forwarded).toEqual(['Bitcoin, HYPE', 'x'.repeat(300), null])
+  })
+
   test('accepts auto language without forcing a sidecar language', async () => {
     const forwarded: Array<{ language: FormDataEntryValue | null }> = []
     const whisperFetch: TranscriptionFetch = async (_url, init) => {

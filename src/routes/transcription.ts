@@ -347,12 +347,17 @@ function normalizeMultipartWebhookUrlField(value: unknown) {
   return normalized === false ? value : normalized
 }
 
-function createWhisperTranscriptionFormData(file: File, level: TranscriptionLevel, language: TranscriptionLanguage) {
+const HOTWORDS_MAX_CHARS = 300
+
+function createWhisperTranscriptionFormData(file: File, level: TranscriptionLevel, language: TranscriptionLanguage, hotwords?: string) {
   const form = new FormData()
   form.set('file', file, file.name)
   form.set('level', level)
   if (language !== 'auto') {
     form.set('language', language)
+  }
+  if (hotwords?.trim()) {
+    form.set('hotwords', hotwords.trim().slice(0, HOTWORDS_MAX_CHARS))
   }
   return form
 }
@@ -1257,7 +1262,11 @@ const transcriptionSyncRequestSchema = z
       description: 'Audio or video file uploaded for short synchronous transcription.'
     }),
     level: transcriptionSyncLevelFieldSchema,
-    language: transcriptionSyncLanguageFieldSchema
+    language: transcriptionSyncLanguageFieldSchema,
+    hotwords: z.string().optional().openapi({
+      example: 'Bitcoin, Ethereum, HYPE',
+      description: `Optional names the audio is likely to contain, so they are spelled right. Cut at ${HOTWORDS_MAX_CHARS} characters.`
+    })
   })
   .openapi('TranscriptionSyncRequest', {
     description: 'Multipart synchronous transcription fields for short clips.'
@@ -2183,7 +2192,7 @@ export function transcriptionRoutes(opts: TranscriptionRouteOptions = {}) {
           // A client disconnect must not make an in-flight sidecar call look finished.
           const response = await whisperFetch(`${whisperUrl}/transcribe`, {
             method: 'POST',
-            body: createWhisperTranscriptionFormData(file, level, language)
+            body: createWhisperTranscriptionFormData(file, level, language, form.hotwords)
           })
 
           if (!response.ok) {
