@@ -1,3 +1,5 @@
+import io
+import tempfile
 import threading
 import time
 import unittest
@@ -86,7 +88,6 @@ class SchedulerTests(unittest.TestCase):
     def test_a_check_waits_until_there_is_memory_for_its_model(self):
         free = [500.0]
         self.app._available_mb = lambda: free[0]
-        self.app._own_mb = lambda: 0.0
         check = threading.Thread(target=self.app.transcribe_media,
                                  args=("large-v3-turbo", "video.mp3", "de", 1, "check"))
         check.start()
@@ -96,10 +97,20 @@ class SchedulerTests(unittest.TestCase):
         check.join(5)
         self.assertFalse(check.is_alive())
 
-    def test_memory_the_service_still_holds_counts_as_room(self):
-        self.app._available_mb = lambda: 1600.0
-        self.app._own_mb = lambda: 1750.0
-        self.app.transcribe_media("large-v3-turbo", "video.mp3", "de", 1, "check")
+    def test_the_service_forwards_a_check_without_loading_a_model_or_holding_a_turn(self):
+        self.app.CHECK_URL = "http://127.0.0.1:1"
+        self.app.acquire_model = lambda name: self.fail("the large model is for the check unit")
+        sent = []
+        self.app.forward_check = lambda path, name, fields: sent.append((name, fields, self.app.scheduler.busy)) or {"text": "x"}
+        upload = type("Upload", (), {"filename": "piece.mp3", "file": io.BytesIO(b"audio")})()
+        self.assertEqual(self.app.transcribe(upload, "high", "de", "check", "Ripple"), {"text": "x"})
+        self.assertEqual(sent, [("audio.mp3", {"level": "high", "language": "de", "priority": "check", "hotwords": "Ripple"}, False)])
+
+    def test_a_dead_check_unit_fails_only_the_check(self):
+        self.app.CHECK_URL = "http://127.0.0.1:1"
+        with tempfile.NamedTemporaryFile() as piece, self.assertRaises(Exception) as raised:
+            self.app.forward_check(piece.name, "a.mp3", {"priority": "check"})
+        self.assertIsInstance(raised.exception.__cause__, OSError)
 
 
 if __name__ == "__main__":

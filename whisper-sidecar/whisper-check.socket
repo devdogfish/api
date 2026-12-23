@@ -1,0 +1,7 @@
+[Unit]
+Description=faster-whisper check unit endpoint (devdogfish/trading#71), for the sidecar on this host only
+[Socket]
+ListenStream=127.0.0.1:8005
+Service=whisper-check-proxy.service
+[Install]
+WantedBy=sockets.target

@@ -1,0 +1,23 @@
+[Unit]
+Description=faster-whisper check unit (devdogfish/trading#71): the large model, apart from the normal sidecar
+StopWhenUnneeded=yes
+
+[Service]
+User=whisper
+WorkingDirectory=/opt/whisper/app
+Environment=HF_HOME=/var/lib/whisper WHISPER_DEVICE=cpu WHISPER_COMPUTE_TYPE=int8 WHISPER_CPU_THREADS=4 WHISPER_NUM_WORKERS=1
+Environment=WHISPER_ROLE=check WHISPER_MAX_LOADED_MODELS=1 WHISPER_CHECK_QUIET_SECONDS=0 WHISPER_CHECK_MIN_AVAILABLE_MB=2800
+Environment=WHISPER_MODEL_HIGH_EN=/var/lib/whisper/models/large-v3-turbo-int8 WHISPER_MODEL_HIGH_DE=/var/lib/whisper/models/large-v3-turbo-int8 WHISPER_MODEL_HIGH_AUTO=/var/lib/whisper/models/large-v3-turbo-int8
+ExecStart=/opt/whisper/bin/uvicorn app:app --host 127.0.0.1 --port 8006 --timeout-graceful-shutdown 5
+ExecStartPost=/bin/sh -c 'for i in $(seq 1 120); do curl -fs http://127.0.0.1:8006/health >/dev/null && exit 0; sleep 0.5; done; exit 1'
+MemoryMax=3G
+MemorySwapMax=0
+# The first process the kernel kills when the guest runs out, and the last to get the CPU.
+OOMScoreAdjust=900
+CPUWeight=10
+TimeoutStopSec=15
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/whisper
+ProtectHome=yes
+PrivateTmp=yes

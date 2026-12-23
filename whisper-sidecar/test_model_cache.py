@@ -32,7 +32,7 @@ class ModelCacheTests(unittest.TestCase):
         fake_fastapi.FastAPI = FakeFastAPI
         fake_fastapi.File = lambda *args, **kwargs: None
         fake_fastapi.Form = lambda *args, **kwargs: None
-        fake_fastapi.HTTPException = Exception
+        fake_fastapi.HTTPException = type("HTTPException", (Exception,), {"__init__": lambda self, **kwargs: None})
         fake_fastapi.UploadFile = object
         sys.modules["fastapi"] = fake_fastapi
 

@@ -1,9 +1,12 @@
 import gc
+import json
 import os
 import shutil
 import tempfile
 import threading
 import time
+import urllib.request
+import uuid
 from collections import OrderedDict
 from contextlib import contextmanager
 from pathlib import Path
@@ -28,12 +31,15 @@ LEVELS = {"low", "medium", "high"}
 LANGUAGES = {"en", "de"}
 # interactive: someone waits for this answer (a voice note, a call recording).
 # background: bulk work (podcast episodes) that yields to interactive requests.
-# check: a second reading with the large model, sent one 30 s window per request; it also waits until
-# interactive requests have been quiet for CHECK_QUIET_SECONDS, so a live stream is never held up by it,
-# and the guest has CHECK_MIN_AVAILABLE_MB free for the large model (other services on `ai` use memory too).
+# check: a second reading with the large model, sent one 30 s window per request. This service never loads that
+# model itself: it waits until interactive requests have been quiet for CHECK_QUIET_SECONDS and forwards the request
+# to the check unit (the same app with WHISPER_ROLE=check, its own memory cap, killed first when memory runs out),
+# which loads it once CHECK_MIN_AVAILABLE_MB are free.
 PRIORITIES = {"interactive", "background", "check"}
 CHECK_QUIET_SECONDS = float(os.getenv("WHISPER_CHECK_QUIET_SECONDS", "90"))
-CHECK_MIN_AVAILABLE_MB = int(os.getenv("WHISPER_CHECK_MIN_AVAILABLE_MB", "2600"))
+CHECK_MIN_AVAILABLE_MB = int(os.getenv("WHISPER_CHECK_MIN_AVAILABLE_MB", "2800"))
+CHECK_WORKER = os.getenv("WHISPER_ROLE") == "check"
+CHECK_URL = os.getenv("WHISPER_CHECK_URL", "")
 
 DEFAULT_MODEL_MAP = {
     # Benchmarked on this ARM64 VPS: base was faster and more reliable than tiny,
@@ -70,6 +76,16 @@ class Scheduler:
         self.background_waiting = 0
         self.interactive_done = float("-inf")
 
+    def _quiet(self) -> bool:
+        recent = self.interactive_done + CHECK_QUIET_SECONDS - time.monotonic() > 0
+        return not (self.busy or self.interactive_waiting or recent or _middle_model_in_use())
+
+    def wait_quiet(self) -> None:
+        """Returns once nobody has used the service for a while; holds no turn, so nobody waits for the caller."""
+        with self._cond:
+            while not self._quiet():
+                self._cond.wait(1)
+
     @contextmanager
     def turn(self, priority: str, room=None):
         with self._cond:
@@ -81,11 +97,7 @@ class Scheduler:
                 finally:
                     self.interactive_waiting -= 1
             elif priority == "check":
-                while True:
-                    quiet = self.interactive_done + CHECK_QUIET_SECONDS - time.monotonic()
-                    if not (self.busy or self.interactive_waiting or quiet > 0 or _middle_model_in_use()):
-                        if room is None or room():
-                            break
+                while not (self._quiet() and (room is None or room())):
                     self._cond.wait(1)
             else:
                 self.background_waiting += 1
@@ -152,28 +164,29 @@ def _available_mb() -> float:
     return float("inf")
 
 
-def _own_mb() -> float:
-    """What this process already holds. It keeps an unloaded model's memory and loads the next one into it, so
-    that memory is room for the model, not memory in use."""
-    try:
-        with open("/proc/self/status") as status:
-            for line in status:
-                if line.startswith("VmRSS:"):
-                    return int(line.split()[1]) / 1024
-    except OSError:
-        pass
-    return 0.0
-
-
 def _room_for(model_name: str) -> bool:
-    """Whether the guest can hold the model now; idle models that may not stay beside it are unloaded first."""
-    with _model_lock:
-        if model_name in _models:
-            return True
-        for loaded_name in list(_models):
-            if _too_big_together(model_name, loaded_name) and not _in_use.get(loaded_name):
-                _unload(loaded_name)
-    return _available_mb() + _own_mb() >= CHECK_MIN_AVAILABLE_MB
+    """Whether the guest can hold the model now."""
+    return model_name in _models or _available_mb() >= CHECK_MIN_AVAILABLE_MB
+
+
+def forward_check(media_path: str, filename: str, fields: dict[str, str]) -> dict[str, object]:
+    """The check unit's answer. Its death (out of memory) fails this request only."""
+    boundary = uuid.uuid4().hex
+    with open(media_path, "rb") as handle:
+        audio = handle.read()
+    body = b"".join([
+        *(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode()
+          for name, value in fields.items()),
+        f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{filename}"\r\n\r\n'.encode(),
+        audio, f"\r\n--{boundary}--\r\n".encode(),
+    ])
+    request = urllib.request.Request(f"{CHECK_URL}/transcribe", data=body,
+                                     headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    try:
+        with urllib.request.urlopen(request, timeout=3600) as answer:
+            return json.load(answer)
+    except OSError as error:
+        raise HTTPException(status_code=503, detail="check_unavailable") from error
 
 
 def acquire_model(model_name: str) -> WhisperModel:
@@ -310,6 +323,10 @@ def transcribe(
     if normalized_language not in LANGUAGES and normalized_language is not None:
         raise HTTPException(status_code=400, detail="invalid_language")
 
+    forwarded = normalized_priority == "check" and not CHECK_WORKER
+    if forwarded and not CHECK_URL:
+        raise HTTPException(status_code=503, detail="check_off")
+
     model_name = resolve_model(normalized_level, normalized_language)
     suffix = Path(file.filename or "audio").suffix or ".bin"
     started = time.time()
@@ -319,6 +336,12 @@ def transcribe(
         tmp_path = tmp.name
 
     try:
+        if forwarded:
+            scheduler.wait_quiet()
+            fields = {"level": normalized_level, "language": normalized_language or "auto", "priority": "check"}
+            if hotwords:
+                fields["hotwords"] = hotwords
+            return forward_check(tmp_path, f"audio{suffix}", fields)
         media_path = normalize_media_file(Path(tmp_path))
         segment_list, info = transcribe_media(
             model_name,
