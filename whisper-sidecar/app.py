@@ -152,6 +152,19 @@ def _available_mb() -> float:
     return float("inf")
 
 
+def _own_mb() -> float:
+    """What this process already holds. It keeps an unloaded model's memory and loads the next one into it, so
+    that memory is room for the model, not memory in use."""
+    try:
+        with open("/proc/self/status") as status:
+            for line in status:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) / 1024
+    except OSError:
+        pass
+    return 0.0
+
+
 def _room_for(model_name: str) -> bool:
     """Whether the guest can hold the model now; idle models that may not stay beside it are unloaded first."""
     with _model_lock:
@@ -160,7 +173,7 @@ def _room_for(model_name: str) -> bool:
         for loaded_name in list(_models):
             if _too_big_together(model_name, loaded_name) and not _in_use.get(loaded_name):
                 _unload(loaded_name)
-    return _available_mb() >= CHECK_MIN_AVAILABLE_MB
+    return _available_mb() + _own_mb() >= CHECK_MIN_AVAILABLE_MB
 
 
 def acquire_model(model_name: str) -> WhisperModel:
