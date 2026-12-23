@@ -29,9 +29,11 @@ LANGUAGES = {"en", "de"}
 # interactive: someone waits for this answer (a voice note, a call recording).
 # background: bulk work (podcast episodes) that yields to interactive requests.
 # check: a second reading with the large model, sent one 30 s window per request; it also waits until
-# interactive requests have been quiet for CHECK_QUIET_SECONDS, so a live stream is never held up by it.
+# interactive requests have been quiet for CHECK_QUIET_SECONDS, so a live stream is never held up by it,
+# and the guest has CHECK_MIN_AVAILABLE_MB free for the large model (other services on `ai` use memory too).
 PRIORITIES = {"interactive", "background", "check"}
 CHECK_QUIET_SECONDS = float(os.getenv("WHISPER_CHECK_QUIET_SECONDS", "90"))
+CHECK_MIN_AVAILABLE_MB = int(os.getenv("WHISPER_CHECK_MIN_AVAILABLE_MB", "2600"))
 
 DEFAULT_MODEL_MAP = {
     # Benchmarked on this ARM64 VPS: base was faster and more reliable than tiny,
@@ -69,7 +71,7 @@ class Scheduler:
         self.interactive_done = float("-inf")
 
     @contextmanager
-    def turn(self, priority: str):
+    def turn(self, priority: str, room=None):
         with self._cond:
             if priority == "interactive":
                 self.interactive_waiting += 1
@@ -82,7 +84,8 @@ class Scheduler:
                 while True:
                     quiet = self.interactive_done + CHECK_QUIET_SECONDS - time.monotonic()
                     if not (self.busy or self.interactive_waiting or quiet > 0 or _middle_model_in_use()):
-                        break
+                        if room is None or room():
+                            break
                     self._cond.wait(1)
             else:
                 self.background_waiting += 1
@@ -138,6 +141,28 @@ def _middle_model_in_use() -> bool:
     return any(count and not _is_large(name) and not _is_small(name) for name, count in list(_in_use.items()))
 
 
+def _available_mb() -> float:
+    try:
+        with open("/proc/meminfo") as meminfo:
+            for line in meminfo:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) / 1024
+    except OSError:
+        pass
+    return float("inf")
+
+
+def _room_for(model_name: str) -> bool:
+    """Whether the guest can hold the model now; idle models that may not stay beside it are unloaded first."""
+    with _model_lock:
+        if model_name in _models:
+            return True
+        for loaded_name in list(_models):
+            if _too_big_together(model_name, loaded_name) and not _in_use.get(loaded_name):
+                _unload(loaded_name)
+    return _available_mb() >= CHECK_MIN_AVAILABLE_MB
+
+
 def acquire_model(model_name: str) -> WhisperModel:
     """The loaded model, marked in use until release_model. Loading evicts the least
     recently used idle model once MAX_LOADED_MODELS are loaded; a model in use is never unloaded."""
@@ -187,7 +212,7 @@ def transcribe_media(model_name: str, media_path: str, language: str | None, bea
     The model is loaded inside a turn, so it is never loaded while another request is computing."""
     model = None
     try:
-        with scheduler.turn(priority):
+        with scheduler.turn(priority, room=lambda: _room_for(model_name)):
             model = acquire_model(model_name)
             segments, info = model.transcribe(
                 media_path,

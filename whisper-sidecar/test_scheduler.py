@@ -83,6 +83,18 @@ class SchedulerTests(unittest.TestCase):
         self.app.transcribe_media("large-v3-turbo", "video.mp3", "de", 1, "check")
         self.assertGreaterEqual(time.monotonic() - started, 0.3)
 
+    def test_a_check_waits_until_there_is_memory_for_its_model(self):
+        free = [500.0]
+        self.app._available_mb = lambda: free[0]
+        check = threading.Thread(target=self.app.transcribe_media,
+                                 args=("large-v3-turbo", "video.mp3", "de", 1, "check"))
+        check.start()
+        check.join(0.3)
+        self.assertTrue(check.is_alive())
+        free[0] = 3000.0
+        check.join(5)
+        self.assertFalse(check.is_alive())
+
 
 if __name__ == "__main__":
     unittest.main()
