@@ -76,6 +76,13 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual([s.text for s in segments], ["window 0", "window 1"])
         self.assertFalse(self.app.scheduler.busy)
 
+    def test_a_check_waits_while_interactive_requests_are_recent(self):
+        self.app.CHECK_QUIET_SECONDS = 0.3
+        self.app.transcribe_media("large-v3-turbo", "call.webm", "en", 1, "interactive")
+        started = time.monotonic()
+        self.app.transcribe_media("large-v3-turbo", "video.mp3", "de", 1, "check")
+        self.assertGreaterEqual(time.monotonic() - started, 0.3)
+
 
 if __name__ == "__main__":
     unittest.main()

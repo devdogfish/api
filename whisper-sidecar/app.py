@@ -28,7 +28,10 @@ LEVELS = {"low", "medium", "high"}
 LANGUAGES = {"en", "de"}
 # interactive: someone waits for this answer (a voice note, a call recording).
 # background: bulk work (podcast episodes) that yields to interactive requests.
-PRIORITIES = {"interactive", "background"}
+# check: a second reading with the large model, sent one 30 s window per request; it also waits until
+# interactive requests have been quiet for CHECK_QUIET_SECONDS, so a live stream is never held up by it.
+PRIORITIES = {"interactive", "background", "check"}
+CHECK_QUIET_SECONDS = float(os.getenv("WHISPER_CHECK_QUIET_SECONDS", "90"))
 
 DEFAULT_MODEL_MAP = {
     # Benchmarked on this ARM64 VPS: base was faster and more reliable than tiny,
@@ -63,6 +66,7 @@ class Scheduler:
         self.busy = False
         self.interactive_waiting = 0
         self.background_waiting = 0
+        self.interactive_done = float("-inf")
 
     @contextmanager
     def turn(self, priority: str):
@@ -74,6 +78,12 @@ class Scheduler:
                         self._cond.wait()
                 finally:
                     self.interactive_waiting -= 1
+            elif priority == "check":
+                while True:
+                    quiet = self.interactive_done + CHECK_QUIET_SECONDS - time.monotonic()
+                    if not (self.busy or self.interactive_waiting or quiet > 0 or _middle_model_in_use()):
+                        break
+                    self._cond.wait(1)
             else:
                 self.background_waiting += 1
                 try:
@@ -87,6 +97,8 @@ class Scheduler:
         finally:
             with self._cond:
                 self.busy = False
+                if priority == "interactive":
+                    self.interactive_done = time.monotonic()
                 self._cond.notify_all()
 
 
@@ -108,11 +120,32 @@ def resolve_model(level: str, language: str | None) -> str:
     return DEFAULT_MODEL_MAP[(level, language)]
 
 
+def _is_large(model_name: str) -> bool:
+    return "large" in model_name
+
+
+def _is_small(model_name: str) -> bool:
+    return model_name in {"tiny", "base"}
+
+
+def _too_big_together(one: str, other: str) -> bool:
+    """The large model fits beside `base` only: beside `small` the 4 GB guest is OOM-killed."""
+    return (_is_large(one) and not _is_large(other) and not _is_small(other)) or (
+        _is_large(other) and not _is_large(one) and not _is_small(one))
+
+
+def _middle_model_in_use() -> bool:
+    return any(count and not _is_large(name) and not _is_small(name) for name, count in list(_in_use.items()))
+
+
 def acquire_model(model_name: str) -> WhisperModel:
     """The loaded model, marked in use until release_model. Loading evicts the least
     recently used idle model once MAX_LOADED_MODELS are loaded; a model in use is never unloaded."""
     with _model_lock:
         if model_name not in _models:
+            for loaded_name in list(_models):
+                if _too_big_together(model_name, loaded_name) and not _in_use.get(loaded_name):
+                    _unload(loaded_name)
             for loaded_name in list(_models):
                 if len(_models) < MAX_LOADED_MODELS:
                     break
@@ -150,10 +183,12 @@ def _unload(model_name: str) -> None:
 def transcribe_media(model_name: str, media_path: str, language: str | None, beam_size: int, priority: str,
                      hotwords: str | None = None):
     """faster-whisper decodes lazily, one 30 s window per step of the segment iterator.
-    Interactive work takes one turn for the whole file; background work takes a turn per step."""
-    model = acquire_model(model_name)
+    Interactive and check work take one turn for the whole file; background work takes a turn per step.
+    The model is loaded inside a turn, so it is never loaded while another request is computing."""
+    model = None
     try:
         with scheduler.turn(priority):
+            model = acquire_model(model_name)
             segments, info = model.transcribe(
                 media_path,
                 language=language,
@@ -162,7 +197,7 @@ def transcribe_media(model_name: str, media_path: str, language: str | None, bea
                 hotwords=hotwords,
                 vad_filter=VAD_FILTER and priority == "interactive",
             )
-            if priority == "interactive":
+            if priority != "background":
                 return list(segments), info
         segment_list = []
         while True:
@@ -172,7 +207,8 @@ def transcribe_media(model_name: str, media_path: str, language: str | None, bea
                 return segment_list, info
             segment_list.append(segment)
     finally:
-        release_model(model_name)
+        if model is not None:
+            release_model(model_name)
 
 
 @app.get("/health")

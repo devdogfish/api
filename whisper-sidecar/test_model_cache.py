@@ -51,16 +51,16 @@ class ModelCacheTests(unittest.TestCase):
     def test_two_models_stay_loaded_and_a_third_evicts_the_least_recently_used(self):
         base = self.app.acquire_model("base")
         self.app.release_model("base")
-        turbo = self.app.acquire_model("large-v3-turbo")
-        self.app.release_model("large-v3-turbo")
+        distil = self.app.acquire_model("distil-small.en")
+        self.app.release_model("distil-small.en")
         self.assertFalse(base.closed)
 
         small = self.app.acquire_model("small")
         self.app.release_model("small")
 
         self.assertTrue(base.closed)
-        self.assertFalse(turbo.closed)
-        self.assertEqual(sorted(self.app._models), ["large-v3-turbo", "small"])
+        self.assertFalse(distil.closed)
+        self.assertEqual(sorted(self.app._models), ["distil-small.en", "small"])
         self.assertIs(small, self.app._models["small"])
 
     def test_a_model_in_use_is_never_unloaded(self):
@@ -72,6 +72,19 @@ class ModelCacheTests(unittest.TestCase):
 
         self.assertFalse(base.closed)
         self.assertNotIn("large-v3-turbo", self.app._models)
+
+    def test_the_large_model_never_stays_loaded_beside_a_middle_one(self):
+        large = "/models/large-v3-turbo-int8"
+        first = self.app.acquire_model(large)
+        self.app.release_model(large)
+        self.app.acquire_model("base")
+        self.app.release_model("base")
+        self.assertEqual(sorted(self.app._models), [large, "base"])
+        self.app.acquire_model("small")
+        self.app.release_model("small")
+        self.assertTrue(first.closed)
+        self.app.acquire_model(large)
+        self.assertNotIn("small", self.app._models)
 
 
 if __name__ == "__main__":
