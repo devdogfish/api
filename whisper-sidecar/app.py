@@ -39,6 +39,10 @@ LANGUAGES = {"en", "de"}
 # reads only while no live stream is transcribed, the guest has room for the large model and for this service at its
 # peak, and no Audio Analysis step runs (both hold HEAVY_LOCK, so the two are never in memory together).
 PRIORITIES = {"interactive", "background", "check"}
+# A live caller, which names its words (hotwords), waits for a short piece. faster-whisper's own remedy for a repeat loop, decoding again at five more
+# temperatures, takes minutes (144-212 s for 28 s of a stream on 24 December); a short piece gets one second attempt.
+LIVE_MAX_SECONDS = 40.0
+LIVE_MAX_TOKENS = 200  # per 30 s window: a loop ends there; speech that fills it is read the old way
 CHECK_QUIET_SECONDS = float(os.getenv("WHISPER_CHECK_QUIET_SECONDS", "90"))
 CHECK_MIN_AVAILABLE_MB = int(os.getenv("WHISPER_CHECK_MIN_AVAILABLE_MB", "2200"))  # the large model's own peak
 NORMAL_PEAK_MB = int(os.getenv("WHISPER_NORMAL_PEAK_MB", "2900"))
@@ -318,6 +322,36 @@ def _unload(model_name: str) -> None:
     gc.collect()
 
 
+def _cut_short(segments) -> bool:
+    """A window that used up its tokens without looping: speech too fast for the limit, whose end may be lost."""
+    used: dict[int, int] = {}
+    for segment in segments:
+        if segment.compression_ratio <= 2.4:
+            used[segment.seek] = used.get(segment.seek, 0) + len(segment.tokens)
+    return any(count >= LIVE_MAX_TOKENS - 10 for count in used.values())
+
+
+def transcribe_live(model, media_path: str, hotwords: str | None, options: dict[str, object]):
+    """A short interactive piece in at most two decodes. A repeat loop, or a few unsure words for a whole piece of
+    speech, is read once more with a repeat penalty and without the hotwords (both failures come back with them);
+    a segment that still loops is left out."""
+    bounded = {**options, "max_new_tokens": LIVE_MAX_TOKENS, "temperature": [0.0]}
+    segments, info = model.transcribe(media_path, hotwords=hotwords, **bounded)
+    if info.duration > LIVE_MAX_SECONDS:
+        return model.transcribe(media_path, hotwords=hotwords, **options)
+    first = list(segments)
+    if _cut_short(first):
+        return model.transcribe(media_path, hotwords=hotwords, **options)
+    if not any(segment.compression_ratio > 2.4 or segment.avg_logprob < -1.0 for segment in first):
+        return first, info
+    again, info = model.transcribe(media_path, repetition_penalty=1.15, **bounded)
+    again = list(again)
+    if _cut_short(again):
+        return model.transcribe(media_path, hotwords=hotwords, **options)
+    again = [segment for segment in again if segment.compression_ratio <= 2.4]
+    return again or [segment for segment in first if segment.compression_ratio <= 2.4], info
+
+
 def transcribe_media(model_name: str, media_path: str, language: str | None, beam_size: int, priority: str,
                      hotwords: str | None = None):
     """faster-whisper decodes lazily, one 30 s window per step of the segment iterator.
@@ -329,14 +363,12 @@ def transcribe_media(model_name: str, media_path: str, language: str | None, bea
             if priority == "check":
                 require_check_may_run(model_name)
             model = acquire_model(model_name)
-            segments, info = model.transcribe(
-                media_path,
-                language=language,
-                beam_size=beam_size,
-                condition_on_previous_text=False,
-                hotwords=hotwords,
-                vad_filter=VAD_FILTER and priority == "interactive",
-            )
+            options = {"language": language, "beam_size": beam_size, "condition_on_previous_text": False,
+                       "vad_filter": VAD_FILTER and priority == "interactive"}
+            if priority == "interactive" and hotwords:  # voice notes and calls send none: they are read as before
+                segments, info = transcribe_live(model, media_path, hotwords, options)
+            else:
+                segments, info = model.transcribe(media_path, hotwords=hotwords, **options)
             if priority == "check":
                 done = []
                 for segment in segments:  # decoded one window at a time: a stream that starts stops the reading

@@ -11,6 +11,8 @@ from test_model_cache import ModelCacheTests
 class FakeSegment:
     def __init__(self, index):
         self.start, self.end, self.text = index * 30.0, index * 30.0 + 30.0, f"window {index}"
+        self.compression_ratio, self.avg_logprob = 1.0, -0.3
+        self.seek, self.tokens = 0, []
 
 
 class SteppingModel:
@@ -175,6 +177,82 @@ class SchedulerTests(unittest.TestCase):
         health = self.app.health()
         self.assertIsNone(health["in_work"])
         self.assertLess(health["interactive_age"], 5)
+
+
+class LiveTests(unittest.TestCase):
+    """A short interactive piece: one decode, or two when the first loops or is unsure."""
+
+    def setUp(self):
+        loader = ModelCacheTests("setUp")
+        loader.setUp()
+        self.app = loader.app
+
+    def run_live(self, duration, *answers):
+        calls, waiting = [], list(answers)
+
+        class Model:
+            def transcribe(self, path, **kwargs):
+                calls.append(kwargs)
+                segments = []
+                for ratio, logprob, text in waiting.pop(0) if waiting else []:
+                    segment = FakeSegment(0)
+                    segment.compression_ratio, segment.avg_logprob, segment.text = ratio, logprob, text
+                    segments.append(segment)
+                return iter(segments), type("Info", (), {"duration": duration})()
+
+        segments, _ = self.app.transcribe_live(Model(), "piece.wav", "Ripple", {"language": "de"})
+        return [segment.text for segment in segments], calls
+
+    def test_fast_speech_that_fills_the_limit_is_read_the_old_way(self):
+        calls = []
+
+        class Model:
+            def transcribe(self, path, **kwargs):
+                calls.append(kwargs)
+                segments = [FakeSegment(0), FakeSegment(1)]
+                for segment in segments:
+                    segment.tokens = [0] * 96
+                return iter(segments), type("Info", (), {"duration": 25.0})()
+
+        self.app.transcribe_live(Model(), "piece.wav", "Ripple", {"language": "de"})
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("max_new_tokens", calls[1])
+        self.assertNotIn("temperature", calls[1])
+
+    def test_a_request_without_hotwords_is_read_as_before(self):
+        calls = []
+
+        class Model:
+            def transcribe(self, path, **kwargs):
+                calls.append(kwargs)
+                return iter([]), type("Info", (), {"duration": 20.0, "language": "de"})()
+
+        self.app.acquire_model = lambda name: Model()
+        self.app.transcribe_media("small", "voice.ogg", "de", 1, "interactive")
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("max_new_tokens", calls[0])
+        self.assertNotIn("temperature", calls[0])
+
+    def test_ordinary_speech_is_decoded_once(self):
+        texts, calls = self.run_live(28.0, [(1.6, -0.3, "Bitcoin")])
+        self.assertEqual((texts, len(calls), calls[0]["hotwords"], calls[0]["temperature"]), (["Bitcoin"], 1, "Ripple", [0.0]))
+
+    def test_a_loop_is_read_once_more_without_the_hotwords(self):
+        texts, calls = self.run_live(28.0, [(23.4, -0.2, "QQQ, QQQ")], [(1.6, -0.4, "Widerstand"), (9.0, -0.2, "Gold, Gold")])
+        self.assertEqual((texts, len(calls), calls[1].get("hotwords"), calls[1]["repetition_penalty"]),
+                         (["Widerstand"], 2, None, 1.15))
+
+    def test_an_unsure_piece_gets_the_same_second_reading(self):
+        texts, calls = self.run_live(28.0, [(0.6, -1.8, "und auch die")], [(1.6, -0.4, "hat BTC dieses Hoch")])
+        self.assertEqual((texts, len(calls), calls[1].get("hotwords")), (["hat BTC dieses Hoch"], 2, None))
+
+    def test_the_first_words_stay_when_the_second_reading_has_none(self):
+        texts, _ = self.run_live(28.0, [(0.6, -1.8, "und so")], [(9.0, -0.2, "Gold, Gold")])
+        self.assertEqual(texts, ["und so"])
+
+    def test_a_long_recording_keeps_the_librarys_own_fallback(self):
+        _, calls = self.run_live(600.0, [], [(1.6, -0.3, "x")])
+        self.assertEqual(sorted(calls[1]), ["hotwords", "language"])
 
 
 if __name__ == "__main__":
