@@ -4,6 +4,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 from test_model_cache import ModelCacheTests
 
@@ -38,6 +39,7 @@ class SchedulerTests(unittest.TestCase):
         loader = ModelCacheTests("setUp")
         loader.setUp()
         self.app = loader.app
+        self.app.CHECK_WINDOW = ""
         lock = tempfile.NamedTemporaryFile()
         self.addCleanup(lock.close)
         self.app.HEAVY_LOCK = lock.name
@@ -50,6 +52,35 @@ class SchedulerTests(unittest.TestCase):
         }
         self.app.acquire_model = lambda name: models[name]
         self.app.release_model = lambda name: None
+
+    def test_the_quiet_time_follows_the_clock(self):
+        self.app.CHECK_WINDOW = "07:00-07:30"
+        for clock, on in (("06:59", False), ("07:00", True), ("07:29", True), ("07:30", False)):
+            with mock.patch.object(self.app.time, "strftime", return_value=clock):
+                self.assertIs(self.app.quiet_time(), on, clock)
+
+    def test_background_work_waits_for_the_end_of_the_quiet_time(self):
+        inside, ran = [True], []
+        self.app.quiet_time = lambda: inside[0]
+
+        def work(priority):
+            with self.app.scheduler.turn(priority):
+                ran.append(priority)
+
+        background = threading.Thread(target=work, args=("background",))
+        background.start()
+        background.join(0.3)
+        work("interactive")
+        self.assertEqual(ran, ["interactive"])
+        inside[0] = False
+        background.join(3)
+        self.assertEqual(ran, ["interactive", "background"])
+
+    def test_the_large_model_reads_only_in_the_quiet_time(self):
+        self.app.quiet_time = lambda: False
+        with self.assertRaises(self.app.HTTPException) as refused:
+            self.app.require_check_may_run("large-v3-turbo")
+        self.assertEqual(refused.exception.detail, "check_outside_window")
 
     def test_an_interactive_request_runs_between_background_windows(self):
         results = {}

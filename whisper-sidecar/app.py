@@ -47,6 +47,8 @@ LANGUAGES = {"en", "de"}
 # Nobody waits long: a second reading that cannot run now is answered 503 and asked for again later. The check unit
 # reads only while no live stream is transcribed, the guest has room for the large model and for this service at its
 # peak, and no Audio Analysis step runs (both hold HEAVY_LOCK, so the two are never in memory together).
+# Second readings have a daily quiet time, CHECK_WINDOW (UTC): the large model reads only inside it, and background work
+# waits there for its end (its caller's request just takes longer). The clock ends it, whatever else happens.
 PRIORITIES = {"interactive", "background", "check"}
 # A live caller, which names its words (hotwords), waits for a short piece. faster-whisper's own remedy for a repeat loop, decoding again at five more
 # temperatures, takes minutes (144-212 s for 28 s of a stream on 24 December); a short piece gets one second attempt.
@@ -59,6 +61,7 @@ NORMAL_CGROUP = os.getenv("WHISPER_NORMAL_CGROUP", "/sys/fs/cgroup/system.slice/
 NORMAL_URL = os.getenv("WHISPER_NORMAL_URL", "http://127.0.0.1:8001")  # whisper.service itself, not its socket
 HEAVY_LOCK = os.getenv("WHISPER_HEAVY_LOCK", "/run/ai-heavy.lock")
 LIVE_WITHIN_SECONDS = 90.0  # a stream sends a piece every 20-30 s
+CHECK_WINDOW = os.getenv("WHISPER_CHECK_WINDOW", "07:00-07:30")  # empty: no quiet time
 CHECK_WAIT_SECONDS = 10.0  # the caller gives up after 110 s, loading and decoding included
 CHECK_WORKER = os.getenv("WHISPER_ROLE") == "check"
 CHECK_URL = os.getenv("WHISPER_CHECK_URL", "")
@@ -84,6 +87,14 @@ app = FastAPI(title="girke-api whisper sidecar")
 _models: "OrderedDict[str, WhisperModel]" = OrderedDict()
 _in_use: dict[str, int] = {}
 _model_lock = threading.Lock()
+
+
+def quiet_time() -> bool | None:
+    """Whether the daily window of the second readings is on now; None when none is set."""
+    if not CHECK_WINDOW:
+        return None
+    start, end = CHECK_WINDOW.split("-")
+    return start <= time.strftime("%H:%M", time.gmtime()) < end
 
 
 class Scheduler:
@@ -134,8 +145,8 @@ class Scheduler:
             else:
                 self.background_waiting += 1
                 try:
-                    while self.busy or self.interactive_waiting:
-                        self._cond.wait()
+                    while self.busy or self.interactive_waiting or quiet_time():
+                        self._cond.wait(1)
                 finally:
                     self.background_waiting -= 1
             self.busy = True
@@ -254,6 +265,8 @@ def _load(model_name: str) -> None:
 
 
 def require_check_may_run(model_name: str) -> None:
+    if quiet_time() is False:
+        raise HTTPException(status_code=503, detail="check_outside_window")
     if _live():
         raise HTTPException(status_code=503, detail="check_live_stream")
     global _loading
@@ -384,6 +397,8 @@ def transcribe_media(model_name: str, media_path: str, language: str | None, bea
                     done.append(segment)
                     if _live():
                         raise HTTPException(status_code=503, detail="check_live_stream")
+                    if quiet_time() is False:
+                        raise HTTPException(status_code=503, detail="check_outside_window")
                 return done, info
             if priority != "background":
                 return list(segments), info
@@ -465,6 +480,9 @@ def transcribe(
     forwarded = normalized_priority == "check" and not CHECK_WORKER
     if forwarded and not CHECK_URL:
         raise HTTPException(status_code=503, detail="check_off")
+
+    if forwarded and quiet_time() is False:
+        raise HTTPException(status_code=503, detail="check_outside_window")
 
     model_name = resolve_model(normalized_level, normalized_language)
     suffix = Path(file.filename or "audio").suffix or ".bin"
