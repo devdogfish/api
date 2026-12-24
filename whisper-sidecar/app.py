@@ -1,3 +1,4 @@
+import fcntl
 import gc
 import json
 import os
@@ -33,11 +34,19 @@ LANGUAGES = {"en", "de"}
 # background: bulk work (podcast episodes) that yields to interactive requests.
 # check: a second reading with the large model, sent one 30 s window per request. This service never loads that
 # model itself: it waits until interactive requests have been quiet for CHECK_QUIET_SECONDS and forwards the request
-# to the check unit (the same app with WHISPER_ROLE=check, its own memory cap, killed first when memory runs out),
-# which loads it once CHECK_MIN_AVAILABLE_MB are free.
+# to the check unit (the same app with WHISPER_ROLE=check, its own memory cap, killed first when memory runs out).
+# Nobody waits long: a second reading that cannot run now is answered 503 and asked for again later. The check unit
+# reads only while no live stream is transcribed, the guest has room for the large model and for this service at its
+# peak, and no Audio Analysis step runs (both hold HEAVY_LOCK, so the two are never in memory together).
 PRIORITIES = {"interactive", "background", "check"}
 CHECK_QUIET_SECONDS = float(os.getenv("WHISPER_CHECK_QUIET_SECONDS", "90"))
-CHECK_MIN_AVAILABLE_MB = int(os.getenv("WHISPER_CHECK_MIN_AVAILABLE_MB", "2800"))
+CHECK_MIN_AVAILABLE_MB = int(os.getenv("WHISPER_CHECK_MIN_AVAILABLE_MB", "2200"))  # the large model's own peak
+NORMAL_PEAK_MB = int(os.getenv("WHISPER_NORMAL_PEAK_MB", "2900"))
+NORMAL_CGROUP = os.getenv("WHISPER_NORMAL_CGROUP", "/sys/fs/cgroup/system.slice/whisper.service")
+NORMAL_URL = os.getenv("WHISPER_NORMAL_URL", "http://127.0.0.1:8001")  # whisper.service itself, not its socket
+HEAVY_LOCK = os.getenv("WHISPER_HEAVY_LOCK", "/run/ai-heavy.lock")
+LIVE_WITHIN_SECONDS = 90.0  # a stream sends a piece every 20-30 s
+CHECK_WAIT_SECONDS = 10.0  # the caller gives up after 110 s, loading and decoding included
 CHECK_WORKER = os.getenv("WHISPER_ROLE") == "check"
 CHECK_URL = os.getenv("WHISPER_CHECK_URL", "")
 
@@ -86,14 +95,18 @@ class Scheduler:
         done = self.interactive_done
         return None if done == float("-inf") else round(time.monotonic() - done, 1)
 
-    def wait_quiet(self) -> None:
-        """Returns once nobody has used the service for a while; holds no turn, so nobody waits for the caller."""
+    def wait_quiet(self, seconds: float) -> bool:
+        """Whether nobody has used the service for a while, waiting at most `seconds` for that; holds no turn."""
+        deadline = time.monotonic() + seconds
         with self._cond:
             while not self._quiet():
-                self._cond.wait(1)
+                if time.monotonic() >= deadline:
+                    return False
+                self._cond.wait(min(1.0, max(0.0, deadline - time.monotonic())))
+        return True
 
     @contextmanager
-    def turn(self, priority: str, room=None):
+    def turn(self, priority: str):
         with self._cond:
             if priority == "interactive":
                 self.interactive_waiting += 1
@@ -103,7 +116,7 @@ class Scheduler:
                 finally:
                     self.interactive_waiting -= 1
             elif priority == "check":
-                while not (self._quiet() and (room is None or room())):
+                while not self._quiet():
                     self._cond.wait(1)
             else:
                 self.background_waiting += 1
@@ -172,9 +185,60 @@ def _available_mb() -> float:
     return float("inf")
 
 
+def _normal_reserve_mb() -> float:
+    """What this guest's normal service may still grow by."""
+    try:
+        with open(f"{NORMAL_CGROUP}/memory.stat") as stat:
+            for line in stat:
+                if line.startswith("anon "):
+                    return max(0.0, NORMAL_PEAK_MB - int(line.split()[1]) / 1024 / 1024)
+    except OSError:
+        pass
+    return float(NORMAL_PEAK_MB)
+
+
 def _room_for(model_name: str) -> bool:
     """Whether the guest can hold the model now."""
-    return model_name in _models or _available_mb() >= CHECK_MIN_AVAILABLE_MB
+    return model_name in _models or _available_mb() >= CHECK_MIN_AVAILABLE_MB + _normal_reserve_mb()
+
+
+def _live() -> bool:
+    """Whether the normal service is transcribing for someone who waits, as it does all through a live stream."""
+    try:
+        with urllib.request.urlopen(f"{NORMAL_URL}/health", timeout=5) as answer:
+            state = json.load(answer)
+    except OSError:
+        return False  # not running: nobody is waiting on it
+    age = state.get("interactive_age")
+    return bool(state.get("interactive_waiting")) or (age is not None and age < LIVE_WITHIN_SECONDS)
+
+
+_heavy_lock = None  # held from the first reading until this process exits, and with it the large model
+
+
+def _take_heavy_lock() -> bool:
+    global _heavy_lock
+    if _heavy_lock is None:
+        try:
+            handle = open(HEAVY_LOCK)
+        except OSError:
+            return False
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            handle.close()
+            return False
+        _heavy_lock = handle
+    return True
+
+
+def require_check_may_run(model_name: str) -> None:
+    if _live():
+        raise HTTPException(status_code=503, detail="check_live_stream")
+    if not _room_for(model_name):
+        raise HTTPException(status_code=503, detail="check_memory")
+    if not _take_heavy_lock():
+        raise HTTPException(status_code=503, detail="check_song_analysis")
 
 
 def forward_check(media_path: str, filename: str, fields: dict[str, str]) -> dict[str, object]:
@@ -246,7 +310,9 @@ def transcribe_media(model_name: str, media_path: str, language: str | None, bea
     The model is loaded inside a turn, so it is never loaded while another request is computing."""
     model = None
     try:
-        with scheduler.turn(priority, room=lambda: _room_for(model_name)):
+        with scheduler.turn(priority):
+            if priority == "check":
+                require_check_may_run(model_name)
             model = acquire_model(model_name)
             segments, info = model.transcribe(
                 media_path,
@@ -256,6 +322,13 @@ def transcribe_media(model_name: str, media_path: str, language: str | None, bea
                 hotwords=hotwords,
                 vad_filter=VAD_FILTER and priority == "interactive",
             )
+            if priority == "check":
+                done = []
+                for segment in segments:  # decoded one window at a time: a stream that starts stops the reading
+                    done.append(segment)
+                    if _live():
+                        raise HTTPException(status_code=503, detail="check_live_stream")
+                return done, info
             if priority != "background":
                 return list(segments), info
         segment_list = []
@@ -347,7 +420,8 @@ def transcribe(
 
     try:
         if forwarded:
-            scheduler.wait_quiet()
+            if not scheduler.wait_quiet(CHECK_WAIT_SECONDS):
+                raise HTTPException(status_code=503, detail="check_waits")
             fields = {"level": normalized_level, "language": normalized_language or "auto", "priority": "check"}
             if hotwords:
                 fields["hotwords"] = hotwords

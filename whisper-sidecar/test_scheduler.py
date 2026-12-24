@@ -1,3 +1,4 @@
+import fcntl
 import io
 import tempfile
 import threading
@@ -35,6 +36,10 @@ class SchedulerTests(unittest.TestCase):
         loader = ModelCacheTests("setUp")
         loader.setUp()
         self.app = loader.app
+        lock = tempfile.NamedTemporaryFile()
+        self.addCleanup(lock.close)
+        self.app.HEAVY_LOCK = lock.name
+        self.app.NORMAL_URL = "http://127.0.0.1:1"
         self.log = []
         self.gate = threading.Event()
         models = {
@@ -85,17 +90,50 @@ class SchedulerTests(unittest.TestCase):
         self.app.transcribe_media("large-v3-turbo", "video.mp3", "de", 1, "check")
         self.assertGreaterEqual(time.monotonic() - started, 0.3)
 
-    def test_a_check_waits_until_there_is_memory_for_its_model(self):
-        free = [500.0]
-        self.app._available_mb = lambda: free[0]
-        check = threading.Thread(target=self.app.transcribe_media,
-                                 args=("large-v3-turbo", "video.mp3", "de", 1, "check"))
-        check.start()
-        check.join(0.3)
-        self.assertTrue(check.is_alive())
-        free[0] = 3000.0
-        check.join(5)
-        self.assertFalse(check.is_alive())
+    def read_check(self):
+        try:
+            self.app.transcribe_media("large-v3-turbo", "video.mp3", "de", 1, "check")
+        except self.app.HTTPException as refused:
+            return refused.detail
+        return "read"
+
+    def test_a_check_needs_room_for_its_model_and_the_normal_service_at_its_peak(self):
+        self.app._normal_reserve_mb = lambda: 1000.0
+        self.app._available_mb = lambda: self.app.CHECK_MIN_AVAILABLE_MB + 999.0
+        self.assertEqual(self.read_check(), "check_memory")
+        self.app._available_mb = lambda: self.app.CHECK_MIN_AVAILABLE_MB + 1000.0
+        self.assertEqual(self.read_check(), "read")
+
+    def test_a_check_never_runs_beside_song_analysis_and_keeps_it_out_while_loaded(self):
+        with open(self.app.HEAVY_LOCK) as song:
+            fcntl.flock(song, fcntl.LOCK_EX)
+            self.assertEqual(self.read_check(), "check_song_analysis")
+        self.assertEqual(self.read_check(), "read")
+        with open(self.app.HEAVY_LOCK) as song, self.assertRaises(OSError):
+            fcntl.flock(song, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_a_stream_that_starts_stops_the_reading(self):
+        answers = iter([False, True])
+        self.app._live = lambda: next(answers)
+        self.assertEqual(self.read_check(), "check_live_stream")
+        self.assertEqual(self.log, ["interactive:0"])
+        self.assertFalse(self.app.scheduler.busy)
+
+    def test_a_recent_interactive_request_means_live_in_the_check_unit_too(self):
+        self.app.CHECK_QUIET_SECONDS = 0.0
+        states = iter([{"interactive_age": 25.0}, {"interactive_age": 300.0, "interactive_waiting": 0}])
+        real = self.app.urllib.request.urlopen
+        self.addCleanup(setattr, self.app.urllib.request, "urlopen", real)
+        self.app.urllib.request.urlopen = lambda *args, **kwargs: io.BytesIO(self.app.json.dumps(next(states)).encode())
+        self.assertEqual((self.app._live(), self.app._live()), (True, False))
+
+    def test_the_forwarding_service_answers_at_once_when_it_is_not_quiet(self):
+        self.app.CHECK_URL = "http://127.0.0.1:1"
+        self.app.CHECK_WAIT_SECONDS = 0.1
+        self.app.forward_check = lambda *args: self.fail("not quiet")
+        upload = type("Upload", (), {"filename": "piece.mp3", "file": io.BytesIO(b"audio")})()
+        with self.app.scheduler.turn("background"), self.assertRaises(self.app.HTTPException):
+            self.app.transcribe(upload, "high", "de", "check", None)
 
     def test_the_service_forwards_a_check_without_loading_a_model_or_holding_a_turn(self):
         self.app.CHECK_URL = "http://127.0.0.1:1"
