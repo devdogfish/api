@@ -1,3 +1,4 @@
+import ctypes
 import fcntl
 import gc
 import json
@@ -13,6 +14,14 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+
+# Before any model is loaded: with transparent huge pages this service held twice the memory (two models and a
+# 10-minute piece peaked at 2036 MB, without them 1370 MB, no slower; devdogfish/trading#71).
+try:
+    ctypes.CDLL(None).prctl(41, 1, 0, 0, 0)  # PR_SET_THP_DISABLE
+except (OSError, AttributeError):
+    pass  # not Linux
+
 from faster_whisper import WhisperModel
 from media_normalization import SUPPORTED_AUDIO_EXTENSIONS, SUPPORTED_VIDEO_EXTENSIONS, normalize_media_file
 
