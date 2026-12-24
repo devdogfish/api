@@ -72,6 +72,7 @@ class Scheduler:
     def __init__(self) -> None:
         self._cond = threading.Condition()
         self.busy = False
+        self.in_work: str | None = None
         self.interactive_waiting = 0
         self.background_waiting = 0
         self.interactive_done = float("-inf")
@@ -79,6 +80,11 @@ class Scheduler:
     def _quiet(self) -> bool:
         recent = self.interactive_done + CHECK_QUIET_SECONDS - time.monotonic() > 0
         return not (self.busy or self.interactive_waiting or recent or _middle_model_in_use())
+
+    def interactive_age(self) -> float | None:
+        """Seconds since the last interactive request ended; a live stream keeps this under its piece interval."""
+        done = self.interactive_done
+        return None if done == float("-inf") else round(time.monotonic() - done, 1)
 
     def wait_quiet(self) -> None:
         """Returns once nobody has used the service for a while; holds no turn, so nobody waits for the caller."""
@@ -107,11 +113,13 @@ class Scheduler:
                 finally:
                     self.background_waiting -= 1
             self.busy = True
+            self.in_work = priority
         try:
             yield
         finally:
             with self._cond:
                 self.busy = False
+                self.in_work = None
                 if priority == "interactive":
                     self.interactive_done = time.monotonic()
                 self._cond.notify_all()
@@ -271,6 +279,8 @@ def health() -> dict[str, object]:
         "cpu_threads": CPU_THREADS,
         "loaded_models": sorted(_models.keys()),
         "busy": scheduler.busy,
+        "in_work": scheduler.in_work,
+        "interactive_age": scheduler.interactive_age(),
         "interactive_waiting": scheduler.interactive_waiting,
         "background_waiting": scheduler.background_waiting,
     }

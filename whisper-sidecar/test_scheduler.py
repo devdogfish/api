@@ -112,6 +112,18 @@ class SchedulerTests(unittest.TestCase):
             self.app.forward_check(piece.name, "a.mp3", {"priority": "check"})
         self.assertIsInstance(raised.exception.__cause__, OSError)
 
+    def test_health_says_what_is_in_work_and_when_the_last_interactive_request_ended(self):
+        scheduler = self.app.scheduler
+        self.assertIsNone(self.app.health()["interactive_age"])
+        with scheduler.turn("background"):
+            self.assertEqual(self.app.health()["in_work"], "background")
+        self.assertIsNone(self.app.health()["interactive_age"])
+        with scheduler.turn("interactive"):
+            self.assertEqual(self.app.health()["in_work"], "interactive")
+        health = self.app.health()
+        self.assertIsNone(health["in_work"])
+        self.assertLess(health["interactive_age"], 5)
+
 
 if __name__ == "__main__":
     unittest.main()
