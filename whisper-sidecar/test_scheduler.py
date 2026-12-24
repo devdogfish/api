@@ -127,6 +127,20 @@ class SchedulerTests(unittest.TestCase):
         self.app.urllib.request.urlopen = lambda *args, **kwargs: io.BytesIO(self.app.json.dumps(next(states)).encode())
         self.assertEqual((self.app._live(), self.app._live()), (True, False))
 
+    def test_the_check_unit_loads_its_model_without_holding_the_request(self):
+        self.app.CHECK_WORKER = True
+        release = threading.Event()
+
+        def load(name):
+            release.wait(5)
+            self.app._models[name] = True
+
+        self.app._load = load
+        self.assertEqual((self.read_check(), self.read_check()), ("check_loading", "check_loading"))
+        release.set()
+        self.app._loading.join(5)
+        self.assertEqual(self.read_check(), "read")
+
     def test_the_forwarding_service_answers_at_once_when_it_is_not_quiet(self):
         self.app.CHECK_URL = "http://127.0.0.1:1"
         self.app.CHECK_WAIT_SECONDS = 0.1

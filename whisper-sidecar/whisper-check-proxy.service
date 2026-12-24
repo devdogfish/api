@@ -1,8 +1,8 @@
 [Unit]
-Description=Forward whisper-check.socket to the check unit; exits after 1 idle minute so the large model's memory returns
+Description=Forward whisper-check.socket to the check unit; exits after 5 idle minutes so the large model's memory returns
 BindsTo=whisper-check.service
 Requires=whisper-check.socket
 After=whisper-check.service whisper-check.socket
 [Service]
-ExecStart=/usr/lib/systemd/systemd-socket-proxyd --exit-idle-time=1min 127.0.0.1:8006
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd --exit-idle-time=5min 127.0.0.1:8006
 DynamicUser=yes

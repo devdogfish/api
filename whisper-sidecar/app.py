@@ -232,13 +232,28 @@ def _take_heavy_lock() -> bool:
     return True
 
 
+_loading: threading.Thread | None = None
+
+
+def _load(model_name: str) -> None:
+    acquire_model(model_name)
+    release_model(model_name)
+
+
 def require_check_may_run(model_name: str) -> None:
     if _live():
         raise HTTPException(status_code=503, detail="check_live_stream")
+    global _loading
+    if _loading is not None and _loading.is_alive():
+        raise HTTPException(status_code=503, detail="check_loading")
     if not _room_for(model_name):
         raise HTTPException(status_code=503, detail="check_memory")
     if not _take_heavy_lock():
         raise HTTPException(status_code=503, detail="check_song_analysis")
+    if CHECK_WORKER and model_name not in _models:
+        _loading = threading.Thread(target=_load, args=(model_name,))
+        _loading.start()  # loading takes longer than a caller should hold its request open: ask again
+        raise HTTPException(status_code=503, detail="check_loading")
 
 
 def forward_check(media_path: str, filename: str, fields: dict[str, str]) -> dict[str, object]:
