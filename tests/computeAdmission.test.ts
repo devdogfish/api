@@ -21,8 +21,9 @@ function transcript() {
   })
 }
 
-async function post(app: ReturnType<typeof createApp>, path: string, name: string, signal?: AbortSignal) {
+async function post(app: ReturnType<typeof createApp>, path: string, name: string, signal?: AbortSignal, priority?: string) {
   const body = new FormData()
+  if (priority) body.set('priority', priority)
   body.set('file', new File(['invented media'], name))
   return app.request(path, { method: 'POST', headers: authHeaders, body, signal })
 }
@@ -210,6 +211,31 @@ test('cancelling active async Whisper holds admission and prevents retry or resu
     expect((await store.findByPublicId(id))?.status).toBe('cancelled')
   } finally {
     stopped.resolve()
+    await cleanup()
+  }
+})
+
+test('a check that waits in the sidecar holds up neither interactive nor background requests', async () => {
+  const release = Promise.withResolvers<void>()
+  const checking = Promise.withResolvers<void>()
+  const { app, cleanup } = await fixture({
+    whisperFetch: async (_url, init) => {
+      if ((init!.body as FormData).get('priority') === 'check') {
+        checking.resolve()
+        await release.promise
+      }
+      return transcript()
+    }
+  })
+  try {
+    const check = post(app, sync, 'check.wav', undefined, 'check')
+    await checking.promise
+    expect((await post(app, sync, 'note.wav')).status).toBe(200)
+    expect((await post(app, sync, 'video.wav', undefined, 'background')).status).toBe(200)
+    release.resolve()
+    expect((await check).status).toBe(200)
+  } finally {
+    release.resolve()
     await cleanup()
   }
 })

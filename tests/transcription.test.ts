@@ -205,6 +205,23 @@ describe('transcription capability', () => {
     expect(forwarded).toEqual(['Bitcoin, HYPE', 'x'.repeat(300), null])
   })
 
+  test('forwards background and check, and refuses any other priority', async () => {
+    const forwarded: Array<FormDataEntryValue | null> = []
+    const whisperFetch: TranscriptionFetch = async (_url, init) => {
+      forwarded.push((init?.body as FormData).get('priority'))
+      return Response.json({ text: 'ok', segments: [], duration_seconds: 120, processing_seconds: 0.05, level: 'low', language: 'de', detected_language: 'de', model: 'mock' })
+    }
+    const app = createApp({ apiTokenStore: testApiTokenStore(), version: 'test-version', whisperFetch, transcriptionSyncMaxDurationSeconds: 30 })
+    const send = (fields: Record<string, string>) => app.request('/api/v1/transcription/transcribe', { method: 'POST', headers: authHeaders, body: makeForm(fields) })
+    expect((await send({ priority: 'background' })).status).toBe(200)
+    expect((await send({ priority: 'check' })).status).toBe(200)
+    expect((await send({})).status).toBe(422)
+    expect(forwarded).toEqual(['background', 'check', null])
+    const refused = await send({ priority: 'now' })
+    expect(refused.status).toBe(400)
+    expect(await refused.json()).toEqual({ error: 'invalid_priority' })
+  })
+
   test('accepts auto language without forcing a sidecar language', async () => {
     const forwarded: Array<{ language: FormDataEntryValue | null }> = []
     const whisperFetch: TranscriptionFetch = async (_url, init) => {

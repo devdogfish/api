@@ -25,7 +25,7 @@ Protected endpoints use `bearerAuth`: `Authorization: Bearer <API Token>`.
 - `POST /api/v1/ocr`: protected image OCR upload; returns recognized text and line-level results.
 - `GET /api/v1/llm`, `POST /api/v1/llm/chat`: protected shared model; needs the `llm` token scope.
 - `GET /api/v1/transcription`: protected transcription metadata, including levels, language hints, and media formats.
-- `POST /api/v1/transcription/transcribe`: protected synchronous media transcription for shorter audio or video files. Optional `hotwords`: names likely said, so they are spelled right.
+- `POST /api/v1/transcription/transcribe`: protected synchronous media transcription for shorter audio or video files. Optional `hotwords` (names likely said) and `priority` (`background`, `check`: yield to everyone).
 - `GET /api/v1/transcription/jobs`: protected async transcription job list for the current token.
 - `POST /api/v1/transcription/jobs`: protected async transcription upload; creates a queued background job.
 - `GET /api/v1/transcription/jobs/{job_id}`: protected status and progress lookup for one transcription job.
@@ -34,7 +34,7 @@ Protected endpoints use `bearerAuth`: `Authorization: Bearer <API Token>`.
 
 ## Compute admission
 
-OCR and both transcription paths share one slot per app. Two direct requests and one async worker can wait. Full direct queues return 503 `compute_busy`. Accepted async jobs retain their existing backlog and API. Cancellation frees a wait; running work holds the slot until it settles. Startup resumes queued or expired jobs from matching saved chunks. Terminal results commit before media cleanup.
+OCR and both transcription paths share one slot per app; `background` and `check` each have their own. Two direct requests and one async worker can wait. Full direct queues return 503 `compute_busy`. Cancellation frees a wait; running work holds the slot until it settles. Startup resumes queued or expired jobs from saved chunks.
 
 ## Dashboard edge routes
 
@@ -42,7 +42,7 @@ OCR and both transcription paths share one slot per app. Two direct requests and
 
 ## Webhooks
 
-Use webhooks with async transcription jobs when clients need terminal job updates without polling.
+Async transcription jobs can report their end:
 
 - `transcription.job.completed`
 - `transcription.job.failed`

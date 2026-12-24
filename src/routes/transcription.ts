@@ -349,7 +349,11 @@ function normalizeMultipartWebhookUrlField(value: unknown) {
 
 const HOTWORDS_MAX_CHARS = 300
 
-function createWhisperTranscriptionFormData(file: File, level: TranscriptionLevel, language: TranscriptionLanguage, hotwords?: string) {
+/** `background` and `check` yield to everyone in the sidecar, so each waits in a lane of its own and never in the shared one. */
+const TRANSCRIPTION_PRIORITIES = ['interactive', 'background', 'check'] as const
+type TranscriptionPriority = (typeof TRANSCRIPTION_PRIORITIES)[number]
+
+function createWhisperTranscriptionFormData(file: File, level: TranscriptionLevel, language: TranscriptionLanguage, hotwords?: string, priority: TranscriptionPriority = 'interactive') {
   const form = new FormData()
   form.set('file', file, file.name)
   form.set('level', level)
@@ -358,6 +362,9 @@ function createWhisperTranscriptionFormData(file: File, level: TranscriptionLeve
   }
   if (hotwords?.trim()) {
     form.set('hotwords', hotwords.trim().slice(0, HOTWORDS_MAX_CHARS))
+  }
+  if (priority !== 'interactive') {
+    form.set('priority', priority)
   }
   return form
 }
@@ -1157,11 +1164,17 @@ const transcriptionSyncInvalidLanguageErrorSchema = createLiteralErrorSchema(
   'invalid_language'
 )
 
+const transcriptionSyncInvalidPriorityErrorSchema = createLiteralErrorSchema(
+  'TranscriptionSyncInvalidPriorityErrorResponse',
+  'invalid_priority'
+)
+
 const transcriptionSyncBadRequestResponseSchema = z
   .union([
     transcriptionSyncFileRequiredErrorSchema,
     transcriptionSyncInvalidLevelErrorSchema,
-    transcriptionSyncInvalidLanguageErrorSchema
+    transcriptionSyncInvalidLanguageErrorSchema,
+    transcriptionSyncInvalidPriorityErrorSchema
   ])
   .openapi('TranscriptionSyncBadRequestResponse')
 
@@ -1266,6 +1279,10 @@ const transcriptionSyncRequestSchema = z
     hotwords: z.string().optional().openapi({
       example: 'Bitcoin, Ethereum, HYPE',
       description: `Optional names the audio is likely to contain, so they are spelled right. Cut at ${HOTWORDS_MAX_CHARS} characters.`
+    }),
+    priority: z.enum(TRANSCRIPTION_PRIORITIES).default('interactive').openapi({
+      description:
+        `\`interactive\` (default): someone waits for the answer. \`background\`: bulk work that yields to interactive requests. \`check\`: a second reading that waits until nobody has asked for a while, possibly longer than the client does; ask again. The last two take up to ${DEFAULT_SYNC_MAX_DURATION_SECONDS} s of media.`
     })
   })
   .openapi('TranscriptionSyncRequest', {
@@ -1277,10 +1294,11 @@ type TranscriptionSyncBadRequestResponse = z.infer<typeof transcriptionSyncBadRe
 const transcriptionSyncBadRequestBodies = {
   file: { error: 'file_required' },
   level: { error: 'invalid_level' },
-  language: { error: 'invalid_language' }
+  language: { error: 'invalid_language' },
+  priority: { error: 'invalid_priority' }
 } as const satisfies Record<string, TranscriptionSyncBadRequestResponse>
 
-const transcriptionSyncBadRequestFieldOrder = ['file', 'level', 'language'] as const
+const transcriptionSyncBadRequestFieldOrder = ['file', 'level', 'language', 'priority'] as const
 
 function getTranscriptionSyncBadRequestBody(issues: z.ZodIssue[]): TranscriptionSyncBadRequestResponse {
   return getMultipartFieldErrorBody(issues, transcriptionSyncBadRequestFieldOrder, transcriptionSyncBadRequestBodies)
@@ -2083,6 +2101,7 @@ export function transcriptionRoutes(opts: TranscriptionRouteOptions = {}) {
   const whisperUrl = opts.whisperUrl ?? 'http://whisper:8000'
   const whisperFetch = opts.whisperFetch ?? fetch
   const admission = opts.admission ?? new ComputeAdmission()
+  const lanes: Record<TranscriptionPriority, ComputeAdmission> = { interactive: admission, background: new ComputeAdmission(), check: new ComputeAdmission() }
   const uploadDir = opts.uploadDir ?? './var/transcription-uploads'
   const jobStore = opts.jobStore ?? new InMemoryTranscriptionJobStore()
   const mediaProcessor = opts.mediaProcessor ?? createFfmpegMediaProcessor()
@@ -2167,6 +2186,7 @@ export function transcriptionRoutes(opts: TranscriptionRouteOptions = {}) {
       const file = form.file
       const level = form.level
       const language = form.language
+      const maxDurationSeconds = form.priority === 'interactive' ? syncMaxDurationSeconds : DEFAULT_SYNC_MAX_DURATION_SECONDS
       if (file.size > syncMaxUploadBytes) {
         return c.json(createTranscriptionSyncUploadTooLargeBody(syncMaxUploadBytes), 413)
       }
@@ -2176,13 +2196,13 @@ export function transcriptionRoutes(opts: TranscriptionRouteOptions = {}) {
 
       const signal = c.req.raw.signal
       try {
-        return await admission.run(async () => {
+        return await lanes[form.priority].run(async () => {
           signal.throwIfAborted()
           const tempUpload = await writeTempUpload(file)
           try {
             const duration = await durationProbe.probe(tempUpload.path)
-            if (duration.durationSeconds !== null && duration.durationSeconds > syncMaxDurationSeconds) {
-              return c.json(createTranscriptionSyncMediaTooLongBody(syncMaxDurationSeconds), 422)
+            if (duration.durationSeconds !== null && duration.durationSeconds > maxDurationSeconds) {
+              return c.json(createTranscriptionSyncMediaTooLongBody(maxDurationSeconds), 422)
             }
           } finally {
             await rm(tempUpload.dir, { recursive: true, force: true })
@@ -2192,7 +2212,7 @@ export function transcriptionRoutes(opts: TranscriptionRouteOptions = {}) {
           // A client disconnect must not make an in-flight sidecar call look finished.
           const response = await whisperFetch(`${whisperUrl}/transcribe`, {
             method: 'POST',
-            body: createWhisperTranscriptionFormData(file, level, language, form.hotwords)
+            body: createWhisperTranscriptionFormData(file, level, language, form.hotwords, form.priority)
           })
 
           if (!response.ok) {
@@ -2206,8 +2226,8 @@ export function transcriptionRoutes(opts: TranscriptionRouteOptions = {}) {
           }
 
           const parsed = whisperTranscriptionResponseSchema.parse(await response.json())
-          if (parsed.duration_seconds > syncMaxDurationSeconds) {
-            return c.json(createTranscriptionSyncMediaTooLongBody(syncMaxDurationSeconds), 422)
+          if (parsed.duration_seconds > maxDurationSeconds) {
+            return c.json(createTranscriptionSyncMediaTooLongBody(maxDurationSeconds), 422)
           }
           return c.json(parsed, 200)
         }, signal)
