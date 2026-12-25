@@ -39,6 +39,21 @@ itself (`deploy/home/girke-deploy`), rolling back to the previous release if
 `girke-deploy status`; create tokens with
 `docker exec girke-api bun run tokens:create <name>`.
 
+## Restore points
+
+`bun run db:restore-point` dumps the database to the `girke_api_restore_points`
+volume and keeps the ten newest. The release does not run it yet. To restore one,
+with `docker compose` carrying the release's project and files, stop the API,
+replace the database with an empty one and load the dump:
+
+```bash
+docker compose stop girke-api
+docker compose exec -T postgres sh -c 'dropdb --force -U "$POSTGRES_USER" "$POSTGRES_DB" && createdb -U "$POSTGRES_USER" "$POSTGRES_DB"'
+docker compose run --rm --no-deps -T girke-api sh -c 'pg_restore --exit-on-error --no-owner --dbname="$DATABASE_URL" /var/lib/girke-restore-points/<file>'
+```
+
+Then start the release that was live when the dump was made.
+
 ## Private redaction proof
 
 In an offline development environment, stage Python 3.12 with PyMuPDF 1.27.2.3

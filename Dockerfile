@@ -8,7 +8,9 @@ WORKDIR /app
 ENV NODE_ENV=production
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ffmpeg tesseract-ocr tesseract-ocr-script-latn \
+  && apt-get install -y --no-install-recommends ffmpeg tesseract-ocr tesseract-ocr-script-latn postgresql-common \
+  && /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y \
+  && apt-get install -y --no-install-recommends postgresql-client-16 \
   && rm -rf /var/lib/apt/lists/*
 COPY --from=deps /app/node_modules ./node_modules
 COPY package.json tsconfig.json drizzle.config.ts CODEBASE.md ./
