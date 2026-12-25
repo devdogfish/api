@@ -15,25 +15,14 @@ before reading the body.
 
 ## Release
 
-`home/girke-deploy` runs every minute from `girke-deploy.timer` inside the VM. It
-fetches `main` over HTTPS (the repo is public, so nothing pushes into the VM),
-builds `girke-api:<sha>` and `girke-whisper:<sha>`, migrates, recreates the API and
-Whisper, and requires `/health` plus `/version` = `<sha>` within 90 s. Any failure
-restores the previous release and records the SHA as failed until `main` moves on.
-Several merges in a row deploy as the newest one.
-
-```sh
-girke-deploy status
-girke-deploy --ref <branch-or-sha>   # staging only
-journalctl -u girke-deploy
-```
+Ops releases every push to `main` (`../ops.toml`, "Release" in `../README.md`).
 
 ## Setup
 
 1. Atlas: `ssh atlas-ops sudo -n /usr/local/libexec/agent-ops/vm-service 3500 create`, then `... vm-service 3500 up`.
 2. Copy `home/` into the VM and run `setup-vm.sh`; approve the printed Tailscale login URL, then run it again.
-3. Put the Hostinger `.env` at `/srv/girke-api/.env` (0600) and the Boards files in
-   `/srv/girke-api/boards`; restore the Postgres dump; `girke-deploy --ref main`;
-   `systemctl enable --now girke-deploy.timer`.
+3. Put the database's `.env` at `/srv/girke-api/.env` (0600) and the Boards files in
+   `/srv/girke-api/boards`; `docker compose -f database/compose.yaml up -d`, restore
+   the Postgres dump, then add the app to Ops.
 4. Gate (Owner sudo once): `sudo bash gate/install.sh girke-api.<tailnet>.ts.net`.
 5. Vercel: `cd vercel-edge && vercel deploy --prod`, then add `api.girke.dev` to the project.

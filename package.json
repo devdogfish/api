@@ -12,6 +12,7 @@
     "typecheck": "tsc --noEmit",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
+    "db:migrations-pending": "bun run scripts/migrations-pending.ts",
     "db:restore-point": "bun run scripts/restore-point.ts",
     "tokens:create": "bun run scripts/tokens-create.ts",
     "tokens:revoke": "bun run scripts/tokens-revoke.ts",

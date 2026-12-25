@@ -1,0 +1,24 @@
+# The database, a project of its own that no release creates, restarts or removes.
+# By hand, once: docker compose -f database/compose.yaml up -d
+name: girke-api-db
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: girke-api-postgres
+    env_file: /srv/girke-api/.env
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+    name: girke_api_postgres_data
+
+networks:
+  default:
+    name: girke-api-db

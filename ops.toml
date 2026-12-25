@@ -1,0 +1,31 @@
+# How Ops builds, checks and releases this app. The database is not part of it: database/compose.yaml.
+[app.girke-api]
+method = "home-images"
+build = { targets = ["api", "whisper", "edge"] }
+smoke = "deploy/smoke.sh"
+health = { path = "/version", revision = "version", timeout_seconds = 90 }
+
+[app.girke-api.switch]
+strategy = "in-place"
+compose = "compose.yaml"
+
+[app.girke-api.env]
+required = ["DATABASE_URL"]
+optional = [
+  "CONTACT_FROM_EMAIL", "CONTACT_RECEIVING_EMAIL", "CONTACT_SMTP_HOST", "CONTACT_SMTP_PASSWORD",
+  "CONTACT_SMTP_PORT", "CONTACT_SMTP_SECURE", "CONTACT_SMTP_USER",
+  "SENDER_API_TOKEN", "SENDER_GROUP_ID",
+  "LLM_URL", "LLM_API_KEY", "GIRKE_LLAMA_COMPLETION",
+  "TRANSCRIPTION_KEEP_MEDIA", "TRANSCRIPTION_SYNC_MAX_UPLOAD_BYTES", "TRANSCRIPTION_SYNC_MAX_DURATION_SECONDS",
+  "TRANSCRIPTION_ASYNC_MAX_UPLOAD_BYTES", "TRANSCRIPTION_ASYNC_MAX_DURATION_SECONDS",
+  "TRANSCRIPTION_WEBHOOK_SECRET", "TRANSCRIPTION_WEBHOOK_MAX_ATTEMPTS", "TRANSCRIPTION_WEBHOOK_RETRY_BASE_DELAY_MS",
+  "WHISPER_MODEL", "WHISPER_DEVICE", "WHISPER_COMPUTE_TYPE", "WHISPER_CPU_THREADS", "WHISPER_NUM_WORKERS",
+  "WHISPER_MODEL_LOW_EN", "WHISPER_MODEL_LOW_DE", "WHISPER_MODEL_LOW_AUTO",
+  "WHISPER_MODEL_MEDIUM_EN", "WHISPER_MODEL_MEDIUM_DE", "WHISPER_MODEL_MEDIUM_AUTO",
+  "WHISPER_MODEL_HIGH_EN", "WHISPER_MODEL_HIGH_DE", "WHISPER_MODEL_HIGH_AUTO",
+]
+
+[app.girke-api.migrate]
+command = "bun run db:migrate"
+check = "bun run db:migrations-pending"
+restore_point = "bun run db:restore-point"

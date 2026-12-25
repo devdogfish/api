@@ -6,53 +6,50 @@ Permanent service for `api.girke.dev`, separate from the LLM Wiki app/API. The o
 
 - Host: Atlas VM 3500 `girke-api` (quantself ADR 0045, "Girke API on Atlas"); see `deploy/README.md`
 - Public path: `api.girke.dev` (Vercel `girke-api-edge`) -> Gate Funnel :10000 -> tailnet -> VM
-- Release root in the VM: `/srv/girke-api` (`.env`, `releases/`, `state/`, `boards/`)
+- In the VM: `/srv/girke-api` (the database's `.env`, `boards/`)
 - API: Hono/TypeScript in `src/`
 - Postgres: Docker Compose service `girke-api-postgres`
 - Whisper sidecar: FastAPI service `girke-api-whisper`
-- Public Caddy: Docker Compose service `girke-caddy`
+- Edge Caddy: Docker Compose service `girke-edge`
 - Route overview: `CODEBASE.md`
 
 ## Secrets/config
 
-- Runtime env file: `/root/api/.env`
+- The app's settings are held by Ops and listed by name in `ops.toml`
 - API auth: Girke bearer tokens in Postgres. Create/revoke with `bun run tokens:create <name>` and `bun run tokens:revoke <id>`.
 - Do not commit `.env`.
+
+## Release
+
+A push to `main` is released by Ops: it builds the three images, runs
+`deploy/smoke.sh`, makes a restore point and migrates when a migration is pending,
+switches to the new version and checks `/version`. The app is `compose.yaml`; the
+database is `database/compose.yaml`, started once by hand and never by a release.
 
 ## Operations
 
 ```bash
-cd /root/api
-export PATH="$HOME/.bun/bin:$PATH"
 bun test
 bun run typecheck
-docker compose -f docker-compose.yml -f docker-compose.hostinger.yml up -d postgres
-docker compose -f docker-compose.yml -f docker-compose.hostinger.yml run --build --rm girke-api bun run db:migrate
-docker compose -f docker-compose.yml -f docker-compose.hostinger.yml run --build --rm girke-api bun run tokens:create <name>
+docker exec girke-api bun run tokens:create <name>
 ```
 
 Database migrations are generated in `drizzle/`. Token values are printed once
-and stored as hashes. The VM fetches `main` every minute and releases new commits
-itself (`deploy/home/girke-deploy`), rolling back to the previous release if
-`/health` or `/version` fails. The `Deploy` workflow only waits until
-`https://api.girke.dev/version` reports the pushed commit. In the VM, run
-`girke-deploy status`; create tokens with
-`docker exec girke-api bun run tokens:create <name>`.
+and stored as hashes.
 
 ## Restore points
 
-`bun run db:restore-point` dumps the database to the `girke_api_restore_points`
-volume and keeps the ten newest. The release does not run it yet. To restore one,
-with `docker compose` carrying the release's project and files, stop the API,
-replace the database with an empty one and load the dump:
+`bun run db:restore-point` dumps the database to the `girke-api_restore_points`
+volume and keeps the ten newest. To restore one, stop the API, replace the
+database with an empty one and load the dump, then release the commit that was
+live when the dump was made:
 
 ```bash
-docker compose stop girke-api
-docker compose exec -T postgres sh -c 'dropdb --force -U "$POSTGRES_USER" "$POSTGRES_DB" && createdb -U "$POSTGRES_USER" "$POSTGRES_DB"'
-docker compose run --rm --no-deps -T girke-api sh -c 'pg_restore --exit-on-error --no-owner --dbname="$DATABASE_URL" /var/lib/girke-restore-points/<file>'
+docker stop girke-api
+docker exec girke-api-postgres sh -c 'dropdb --force -U "$POSTGRES_USER" "$POSTGRES_DB" && createdb -U "$POSTGRES_USER" "$POSTGRES_DB"'
+docker run --rm --network girke-api-db -e DATABASE_URL -v girke-api_restore_points:/var/lib/girke-restore-points <api image> \
+  sh -c 'pg_restore --exit-on-error --no-owner --dbname="$DATABASE_URL" /var/lib/girke-restore-points/<file>'
 ```
-
-Then start the release that was live when the dump was made.
 
 ## Private redaction proof
 

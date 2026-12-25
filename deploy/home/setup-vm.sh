@@ -1,6 +1,6 @@
 #!/bin/bash
 # One-time setup inside vm api (Atlas VM 3500), run as root via `qm guest exec`.
-# Installs Docker, Tailscale and the pull deployer. Idempotent. The first run
+# Installs Docker and Tailscale. Releases come from Ops (ops.toml). Idempotent. The first run
 # exits 3 with TAILSCALE_LOGIN_URL; approve it, then run again.
 #
 #   qm guest exec 3500 -- bash /root/girke-setup/setup-vm.sh
@@ -48,13 +48,6 @@ if [ "$(tailscale status --json | sed -n 's/^  "BackendState": "\(.*\)",$/\1/p')
 fi
 tailscale serve --bg --tcp=8080 tcp://127.0.0.1:8080
 
-install -d -m 0750 /srv/girke-api /srv/girke-api/releases /srv/girke-api/state
+install -d -m 0750 /srv/girke-api
 install -d -m 0755 /srv/girke-api/boards
-[ -d /srv/girke-api/repo ] || git init -q --bare /srv/girke-api/repo
-docker network inspect girke-edge >/dev/null 2>&1 || docker network create girke-edge >/dev/null
-
-src=$(dirname "$0")
-install -m 0755 "$src/girke-deploy" /usr/local/sbin/girke-deploy
-install -m 0644 "$src/girke-deploy.service" "$src/girke-deploy.timer" /etc/systemd/system/
-systemctl daemon-reload
-echo "SETUP_DONE: put .env at /srv/girke-api/.env (0600), Boards at /srv/girke-api/boards, then: girke-deploy --ref main; systemctl enable --now girke-deploy.timer"
+echo "SETUP_DONE: put the database's .env at /srv/girke-api/.env (0600) and the Boards at /srv/girke-api/boards"

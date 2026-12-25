@@ -1,0 +1,81 @@
+# The app, as Ops runs it. Ops fills OPS_IMAGE_*, OPS_REVISION and the names ops.toml lists.
+# No database here: database/compose.yaml.
+services:
+  girke-api:
+    container_name: girke-api
+    image: ${OPS_IMAGE_API}
+    environment:
+      - APP_VERSION=${OPS_REVISION}
+      - TRANSCRIPTION_UPLOAD_DIR=/tmp/girke-transcription-uploads
+      - DATABASE_URL
+      - CONTACT_FROM_EMAIL
+      - CONTACT_RECEIVING_EMAIL
+      - CONTACT_SMTP_HOST
+      - CONTACT_SMTP_PASSWORD
+      - CONTACT_SMTP_PORT
+      - CONTACT_SMTP_SECURE
+      - CONTACT_SMTP_USER
+      - SENDER_API_TOKEN
+      - SENDER_GROUP_ID
+      - LLM_URL
+      - LLM_API_KEY
+      - GIRKE_LLAMA_COMPLETION
+      - TRANSCRIPTION_KEEP_MEDIA
+      - TRANSCRIPTION_SYNC_MAX_UPLOAD_BYTES
+      - TRANSCRIPTION_SYNC_MAX_DURATION_SECONDS
+      - TRANSCRIPTION_ASYNC_MAX_UPLOAD_BYTES
+      - TRANSCRIPTION_ASYNC_MAX_DURATION_SECONDS
+      - TRANSCRIPTION_WEBHOOK_SECRET
+      - TRANSCRIPTION_WEBHOOK_MAX_ATTEMPTS
+      - TRANSCRIPTION_WEBHOOK_RETRY_BASE_DELAY_MS
+    volumes:
+      - transcription_uploads:/tmp/girke-transcription-uploads
+    depends_on:
+      - whisper
+    networks:
+      - default
+      - database
+    restart: unless-stopped
+
+  # Where Ops runs the restore point and the migration.
+  migrate:
+    image: ${OPS_IMAGE_API}
+    profiles: [migrate]
+    restart: "no"
+    environment:
+      - DATABASE_URL
+    volumes:
+      - restore_points:/var/lib/girke-restore-points
+    networks:
+      - database
+
+  whisper:
+    container_name: girke-api-whisper
+    image: ${OPS_IMAGE_WHISPER}
+    volumes:
+      - whisper_cache:/root/.cache/huggingface
+    restart: unless-stopped
+
+  edge:
+    container_name: girke-edge
+    image: ${OPS_IMAGE_EDGE}
+    depends_on:
+      - girke-api
+    # Loopback only; the tailnet reaches it through the machine's own route.
+    ports:
+      - '127.0.0.1:8080:8080'
+    volumes:
+      - /srv/girke-api/boards:/srv/boards:ro
+    restart: unless-stopped
+
+volumes:
+  whisper_cache:
+    name: girke_api_whisper_cache
+  transcription_uploads:
+    name: girke_api_transcription_uploads
+  restore_points:
+
+networks:
+  database:
+    external: true
+    name: girke-api-db
