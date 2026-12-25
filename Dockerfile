@@ -8,7 +8,7 @@ WORKDIR /app
 ENV NODE_ENV=production
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ffmpeg tesseract-ocr tesseract-ocr-script-latn postgresql-common \
+  && apt-get install -y --no-install-recommends ffmpeg tesseract-ocr tesseract-ocr-script-latn postgresql-common ca-certificates \
   && /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y \
   && apt-get install -y --no-install-recommends postgresql-client-16 \
   && rm -rf /var/lib/apt/lists/*
