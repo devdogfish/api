@@ -1,6 +1,6 @@
-# Home deployment (Atlas `vm api`)
+# Home deployment (VM 3800, `services`)
 
-`api.girke.dev` moves from Hostinger to Atlas VM 3500 (quantself ADR 0045, "Girke API on Atlas").
+`api.girke.dev` runs on `services`, released by Ops.
 
 ```text
 client -> api.girke.dev (CNAME to Vercel) -> Vercel project girke-api-edge (vercel-edge/)
@@ -19,10 +19,12 @@ Ops releases every push to `main` (`../ops.toml`, "Release" in `../README.md`).
 
 ## Setup
 
-1. Atlas: `ssh atlas-ops sudo -n /usr/local/libexec/agent-ops/vm-service 3500 create`, then `... vm-service 3500 up`.
-2. Copy `home/` into the VM and run `setup-vm.sh`; approve the printed Tailscale login URL, then run it again.
-3. Put the database's `.env` at `/srv/girke-api/.env` (0600) and the Boards files in
-   `/srv/girke-api/boards`; `docker compose -f database/compose.yaml up -d`, restore
-   the Postgres dump, then add the app to Ops.
+1. On `services`: the Tailscale node `girke-api` (`tag:girke-api`) with `tailscale serve --bg --tcp=8080 tcp://127.0.0.1:8081`,
+   the firewall and the way to Whisper (devdogfish/quantself, `scripts/infra/services/stacks/girke-api`).
+2. The database's `.env` at `/srv/girke-api/.env` (0600: `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`) and the Boards
+   files in `/srv/girke-api/boards`; `docker compose -f database/compose.yaml up -d`, restore the Postgres dump.
+3. `ops apps add devdogfish/api --machine services --domain api.girke.dev:8081:public`, then its values.
 4. Gate (Owner sudo once): `sudo bash gate/install.sh girke-api.<tailnet>.ts.net`.
 5. Vercel: `cd vercel-edge && vercel deploy --prod`, then add `api.girke.dev` to the project.
+
+Gate keeps connections open. After the forward is changed they still lead to the old port until what listens there stops.
