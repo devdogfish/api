@@ -19,6 +19,12 @@ volumes:
   postgres_data:
     name: girke_api_postgres_data
 
+# Fixed, because girke-ai-whisper.socket and girke-api.nft on the machine name it (devdogfish/quantself,
+# scripts/infra/services/stacks/girke-api).
 networks:
   default:
     name: girke-api-db
+    ipam:
+      config:
+        - subnet: 172.29.50.0/24
+          gateway: 172.29.50.1

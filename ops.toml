@@ -1,16 +1,19 @@
 # How Ops builds, checks and releases this app. The database is not part of it: database/compose.yaml.
 [app.girke-api]
 method = "home-images"
-build = { targets = ["api", "whisper", "edge"] }
+build = { targets = ["api", "edge"] }
 smoke = "deploy/smoke.sh"
 health = { path = "/version", revision = "version", timeout_seconds = 90 }
 
 [app.girke-api.switch]
-strategy = "in-place"
+strategy = "blue-green"
 compose = "compose.yaml"
+# Requests that run stay with the version that got them. Transcription jobs are claimed in the database, so two versions may run.
+drain_seconds = 600
 
 [app.girke-api.env]
-required = ["DATABASE_URL"]
+# WHISPER_URL is Whisper on the machine `ai`; without it transcription fails.
+required = ["DATABASE_URL", "WHISPER_URL"]
 optional = [
   "CONTACT_FROM_EMAIL", "CONTACT_RECEIVING_EMAIL", "CONTACT_SMTP_HOST", "CONTACT_SMTP_PASSWORD",
   "CONTACT_SMTP_PORT", "CONTACT_SMTP_SECURE", "CONTACT_SMTP_USER",
@@ -19,10 +22,6 @@ optional = [
   "TRANSCRIPTION_KEEP_MEDIA", "TRANSCRIPTION_SYNC_MAX_UPLOAD_BYTES", "TRANSCRIPTION_SYNC_MAX_DURATION_SECONDS",
   "TRANSCRIPTION_ASYNC_MAX_UPLOAD_BYTES", "TRANSCRIPTION_ASYNC_MAX_DURATION_SECONDS",
   "TRANSCRIPTION_WEBHOOK_SECRET", "TRANSCRIPTION_WEBHOOK_MAX_ATTEMPTS", "TRANSCRIPTION_WEBHOOK_RETRY_BASE_DELAY_MS",
-  "WHISPER_MODEL", "WHISPER_DEVICE", "WHISPER_COMPUTE_TYPE", "WHISPER_CPU_THREADS", "WHISPER_NUM_WORKERS",
-  "WHISPER_MODEL_LOW_EN", "WHISPER_MODEL_LOW_DE", "WHISPER_MODEL_LOW_AUTO",
-  "WHISPER_MODEL_MEDIUM_EN", "WHISPER_MODEL_MEDIUM_DE", "WHISPER_MODEL_MEDIUM_AUTO",
-  "WHISPER_MODEL_HIGH_EN", "WHISPER_MODEL_HIGH_DE", "WHISPER_MODEL_HIGH_AUTO",
 ]
 
 [app.girke-api.migrate]

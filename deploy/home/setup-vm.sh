@@ -46,7 +46,7 @@ if [ "$(tailscale status --json | sed -n 's/^  "BackendState": "\(.*\)",$/\1/p')
   echo "TAILSCALE_LOGIN_URL=$url"
   exit 3
 fi
-tailscale serve --bg --tcp=8080 tcp://127.0.0.1:8080
+tailscale serve --bg --tcp=8080 tcp://127.0.0.1:8081
 
 install -d -m 0750 /srv/girke-api
 install -d -m 0755 /srv/girke-api/boards

@@ -1,8 +1,8 @@
 #!/bin/bash
 # The new images against an empty database: it migrates, the API answers for this commit
-# through the edge, and Whisper's code loads. Gets the images in ops.toml's order.
+# through the edge. Gets the images in ops.toml's order.
 set -euo pipefail
-api=$1 whisper=$2 edge=$3 run=girke-smoke-$$
+api=$1 edge=$2 run=girke-smoke-$$
 trap 'docker rm -fv "$run-db" "$run-api" "$run-edge" >/dev/null 2>&1; docker network rm "$run" >/dev/null 2>&1' EXIT
 docker network create "$run" >/dev/null
 docker run -d --name "$run-db" --network "$run" -e POSTGRES_USER=smoke -e POSTGRES_PASSWORD=smoke -e POSTGRES_DB=smoke postgres:16-alpine >/dev/null
@@ -19,5 +19,4 @@ ask() { docker exec "$run-edge" wget -qO- -T 3 "http://127.0.0.1:8080$1" 2>/dev/
 for _ in $(seq 30); do said=$(ask /version) && break; sleep 1; done
 [ "${said:-}" = "{\"version\":\"$OPS_REVISION\"}" ] || { docker logs "$run-api"; echo "the API says ${said:-nothing}, not $OPS_REVISION"; exit 1; }
 ask /health | grep -q '"ok":true'
-docker run --rm --network none --entrypoint python "$whisper" -c 'import app'
 echo "smoke passed"

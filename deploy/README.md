@@ -5,7 +5,7 @@
 ```text
 client -> api.girke.dev (CNAME to Vercel) -> Vercel project girke-api-edge (vercel-edge/)
        -> https://gate.tail555ca5.ts.net:10000 (Gate Funnel) -> Gate Caddy 127.0.0.1:8803 (gate/)
-       -> tailnet girke-api:8080 (tailscale serve) -> edge Caddy -> girke-api:3000 | Boards files
+       -> tailnet girke-api:8080 (tailscale serve to 127.0.0.1:8081) -> edge Caddy -> girke-api:3000 | Boards files
 ```
 
 Same pattern as `meet.girke.dev`. Measured through Vercel: request bodies of 120 MB pass;

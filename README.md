@@ -4,13 +4,13 @@ Permanent service for `api.girke.dev`, separate from the LLM Wiki app/API. The o
 
 ## Layout
 
-- Host: Atlas VM 3500 `girke-api` (quantself ADR 0045, "Girke API on Atlas"); see `deploy/README.md`
-- Public path: `api.girke.dev` (Vercel `girke-api-edge`) -> Gate Funnel :10000 -> tailnet -> VM
+- Host: `services` (Atlas VM 3800); see `deploy/README.md`
+- Public path: `api.girke.dev` (Vercel `girke-api-edge`) -> Gate Funnel :10000 -> tailnet node `girke-api` -> `127.0.0.1:8081`
 - In the VM: `/srv/girke-api` (the database's `.env`, `boards/`)
 - API: Hono/TypeScript in `src/`
 - Postgres: Docker Compose service `girke-api-postgres`
-- Whisper sidecar: FastAPI service `girke-api-whisper`
-- Edge Caddy: Docker Compose service `girke-edge`
+- Whisper: `whisper-sidecar/`, a FastAPI service on the machine `ai`, reached at `WHISPER_URL`
+- Edge Caddy: Docker Compose service `edge`
 - Route overview: `CODEBASE.md`
 
 ## Secrets/config
@@ -21,9 +21,10 @@ Permanent service for `api.girke.dev`, separate from the LLM Wiki app/API. The o
 
 ## Release
 
-A push to `main` is released by Ops: it builds the three images, runs
+A push to `main` is released by Ops: it builds the two images, runs
 `deploy/smoke.sh`, makes a restore point and migrates when a migration is pending,
-switches to the new version and checks `/version`. The app is `compose.yaml`; the
+starts the new version beside the live one, checks `/version`, and moves
+new requests to it. Requests that run end where they began. The app is `compose.yaml`; the
 database is `database/compose.yaml`, started once by hand and never by a release.
 
 ## Operations
@@ -31,7 +32,7 @@ database is `database/compose.yaml`, started once by hand and never by a release
 ```bash
 bun test
 bun run typecheck
-docker exec girke-api bun run tokens:create <name>
+docker exec "$(docker ps -qf label=com.docker.compose.service=girke-api | head -n 1)" bun run tokens:create <name>
 ```
 
 Database migrations are generated in `drizzle/`. Token values are printed once
@@ -45,7 +46,7 @@ database with an empty one and load the dump, then release the commit that was
 live when the dump was made:
 
 ```bash
-docker stop girke-api
+docker stop $(docker ps -qf label=com.docker.compose.service=girke-api)
 docker exec girke-api-postgres sh -c 'dropdb --force -U "$POSTGRES_USER" "$POSTGRES_DB" && createdb -U "$POSTGRES_USER" "$POSTGRES_DB"'
 docker run --rm --network girke-api-db -e DATABASE_URL -v girke-api_restore_points:/var/lib/girke-restore-points <api image> \
   sh -c 'pg_restore --exit-on-error --no-owner --dbname="$DATABASE_URL" /var/lib/girke-restore-points/<file>'
@@ -281,9 +282,9 @@ Protected routes requiring `Authorization: Bearer girke_...`:
 
 Internal Docker-only sidecar routes, not public internet endpoints:
 
-- `GET http://whisper:8000/health`
-- `GET http://whisper:8000/models`
-- `POST http://whisper:8000/transcribe`
+- `GET $WHISPER_URL/health`
+- `GET $WHISPER_URL/models`
+- `POST $WHISPER_URL/transcribe`
 
 ## Audio/video transcription
 
