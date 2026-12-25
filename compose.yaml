@@ -3,6 +3,9 @@
 services:
   girke-api:
     image: ${OPS_IMAGE_API}
+    # Bun as the first process ignores the signal to stop. The edge stops first and lets requests end; an unfinished job is
+    # taken up by the version that stays.
+    init: true
     environment:
       - APP_VERSION=${OPS_REVISION}
       - TRANSCRIPTION_UPLOAD_DIR=/tmp/girke-transcription-uploads
